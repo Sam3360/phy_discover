@@ -141,6 +141,15 @@ phy-discover research export RUN_ID --format json --out investigation.json
 phy-discover research continue RUN_ID --source nasa-exoplanets
 ```
 
+Research reports generate up to three observed-versus-predicted SVG scatter plots from the final
+holdout, with the equality line shown for reference. Candidate coefficients are not refit on the
+plotted points. The report JSON retains the plotted coordinates, and the CLI writes SVG files beside
+the Markdown report. Exporting Markdown to a file also writes its referenced SVGs beside it:
+
+```bash
+phy-discover research export RUN_ID --format md --out investigation.md
+```
+
 The optional NASA Exoplanet Archive integration retrieves catalogued period, semi-major-axis,
 and stellar-mass columns through its public TAP endpoint. `--arxiv-query QUERY` optionally
 retrieves arXiv metadata; it does not read or interpret paper claims. Network failures are
@@ -175,11 +184,20 @@ fitting or accept/reject hypotheses.
 
 Each investigation records its configuration, dataset digest and provenance, sourced background,
 candidate classifications, train/validation/final-holdout metrics, limitations, and proposed
-follow-up settings in `phy_research.sqlite3` and exports Markdown and JSON. `research history`
-and `research export` work offline. Proposed settings are explicitly not measurements.
-`research continue RUN_ID` resumes from a saved bounded input snapshot when available; local
-file inputs are reused only if their recorded byte digest still matches. Otherwise, supply a new
-dataset or source explicitly. Continued runs are linked to their parent in research history.
+follow-up settings in `phy_research.sqlite3` and exports Markdown and JSON. Supported tabular
+inputs up to 10,000 total rows are snapshotted with their experiment grouping; larger or unsupported
+inputs are marked as unsnapshotted. `research history` and `research export` work offline. Proposed
+settings are explicitly not measurements. `research continue RUN_ID` resumes from a saved snapshot
+when available, including after its original files have been removed. If no snapshot was saved,
+local file inputs can be reused only while their recorded byte digest still matches. Otherwise,
+supply a new dataset or source explicitly. Continued runs are linked to their parent in research
+history.
+When explicitly given new evidence, continuation also evaluates each serialized prior equation with
+its original coefficients unchanged against the new run's final holdout. The report shows the
+equation, held-out error, dimensional status, and whether the caller declared independent evidence.
+A matching parent digest is marked non-independent, even if caller metadata says otherwise; a
+different digest alone does not establish independence. The software never upgrades the prior
+finding to a confirmed law based on this screen.
 Unless `--memory` is supplied, the formula engine keeps a field-specific memory JSON file beside
 the research database and reuses it on continuation; `--memory` overrides that path. Runs marked
 non-independent do not write candidate laws into this memory, preventing derived-data fits from

@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from phy_research import (
     continue_investigation,
     main,
     render_markdown,
+    render_prediction_svg,
     run_investigation,
 )
 
@@ -574,6 +576,47 @@ class IntegratedResearchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 continue_investigation(first["id"], database=db)
 
+    def test_deleted_csv_experiments_resume_from_bounded_snapshot(self):
+        rng = np.random.default_rng(918)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            for index in range(3):
+                mass = np.exp(rng.uniform(np.log(0.2), np.log(10), 36))
+                acceleration = np.exp(rng.uniform(np.log(0.1), np.log(20), 36))
+                force = mass * acceleration * (1 + rng.normal(0, 0.001, 36))
+                path = root / f"experiment-{index}.csv"
+                np.savetxt(
+                    path, np.column_stack([force, mass, acceleration]),
+                    delimiter=",", header="F,m,a", comments="",
+                )
+                paths.append(path)
+            db = root / "research.sqlite3"
+            first = run_investigation(
+                "Check whether repeated force measurements agree.",
+                field="classical mechanics", dataset=paths,
+                units={"F": "N", "m": "kg", "a": "m/s^2"},
+                outputs=["F"], database=db, memory=False, seed=6,
+            )
+            self.assertEqual(first["dataset"]["snapshot_status"], "available")
+            self.assertEqual(len(first["dataset"]["snapshot"]["experiments"]), 3)
+            self.assertEqual(
+                first["dataset"]["provenance"]["source_file_sha256"],
+                first["dataset"]["sha256"],
+            )
+            for path in paths:
+                path.unlink()
+
+            resumed = continue_investigation(first["id"], database=db)
+
+        self.assertEqual(resumed["dataset"]["experiments"], 3)
+        self.assertEqual(resumed["validation"]["strategy"], "held-out experiment")
+        self.assertEqual(resumed["dataset"]["snapshot_status"], "available")
+        self.assertEqual(
+            resumed["dataset"]["provenance"]["source_file_sha256"],
+            first["dataset"]["sha256"],
+        )
+
     def test_simulated_regression_fixture_runs_pipeline_and_persists_validation(self):
         # This controlled fixture tests software behavior only; it is not evidence
         # of a physical result and is never exported as an empirical dataset.
@@ -614,12 +657,33 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(stored["dataset"]["sha256"], report["dataset"]["sha256"])
         self.assertEqual(report["experiment_plan"]["status"], "proposed")
         self.assertTrue(report["experiment_plan"]["settings"])
+        self.assertTrue(report["visualizations"])
+        plot = report["visualizations"][0]
+        self.assertLessEqual(plot["plotted_points"], plot["holdout_rows"])
+        self.assertIn("(N)", plot["x_axis"])
+        self.assertIn("(N)", plot["y_axis"])
+        svg_root = ET.fromstring(render_prediction_svg(plot))
+        svg_namespace = "{http://www.w3.org/2000/svg}"
+        self.assertEqual(svg_root.tag, f"{svg_namespace}svg")
+        self.assertEqual(
+            len(svg_root.findall(f".//{svg_namespace}circle")),
+            plot["plotted_points"],
+        )
+        equality_line = next(
+            line for line in svg_root.findall(f".//{svg_namespace}line")
+            if line.attrib.get("stroke") == "#b33b3b"
+        )
+        self.assertAlmostEqual(
+            abs(float(equality_line.attrib["x2"]) - float(equality_line.attrib["x1"])),
+            abs(float(equality_line.attrib["y2"]) - float(equality_line.attrib["y1"])),
+        )
         self.assertFalse(any(
             setting["measurement_performed"]
             for setting in report["experiment_plan"]["settings"]
         ))
         markdown = render_markdown(report)
         self.assertIn("Candidate separation: `no_competing_hypotheses`", markdown)
+        self.assertIn("Saved input snapshot: `available`", markdown)
         self.assertIn("- Set `", markdown)
 
     def test_local_response_uncertainties_are_aligned_and_diagnostic_only(self):
@@ -723,11 +787,112 @@ class IntegratedResearchTests(unittest.TestCase):
                 report["validation"]["measurement_uncertainty"]["status"],
                 "diagnostic_only",
             )
+            self.assertTrue(report["visualizations"])
+            self.assertLessEqual(len(report["visualizations"]), 3)
+            svg_path = output_path / report["visualizations"][0]["file"]
+            self.assertTrue(svg_path.is_file())
+            markdown = next(output_path.glob("*.md")).read_text(encoding="utf-8")
+            self.assertIn(
+                "Final-holdout prediction plots",
+                markdown,
+            )
+            self.assertIn(
+                f"![{report['visualizations'][0]['title']}]({report['visualizations'][0]['file']})",
+                markdown,
+            )
             self.assertEqual(
                 report["dataset"]["measurement_uncertainties_sha256"],
                 report["reproducibility"]["input_configuration"]
                 ["measurement_uncertainties_sha256"],
             )
+            exported_markdown = output_path / "exported" / "investigation.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                export_code = main([
+                    "research", "export", report["id"], "--db",
+                    str(Path(directory) / "research.sqlite3"), "--format", "md",
+                    "--out", str(exported_markdown),
+                ])
+            self.assertEqual(export_code, 0)
+            self.assertTrue((exported_markdown.parent / report["visualizations"][0]["file"]).is_file())
+
+    def test_continuation_rechecks_saved_equations_without_refitting(self):
+        def measurements(seed, scale=1.0):
+            rng = np.random.default_rng(seed)
+            mass = np.exp(rng.uniform(np.log(0.2), np.log(20), 90))
+            acceleration = np.exp(rng.uniform(np.log(0.1), np.log(30), 90))
+            force = scale * mass * acceleration * (1 + rng.normal(0, 0.0005, 90))
+            return {"F": force, "m": mass, "a": acceleration}
+
+        provenance = {
+            "citation": "Separately generated synthetic test fixture; not measured evidence.",
+            "independent_validation": True,
+            "independence_reason": "Independent synthetic sample for software regression testing.",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            first = run_investigation(
+                "Check force scaling across new evidence.", field="classical mechanics",
+                dataset=measurements(31), units={"F": "N", "m": "kg", "a": "m/s^2"},
+                outputs=["F"], database=db, memory=False, seed=7,
+            )
+            parent_law = next(
+                hypothesis for hypothesis in first["hypotheses"]
+                if hypothesis["relation"] == "F = a*m"
+            )
+            reproduced = continue_investigation(
+                first["id"], dataset=measurements(32),
+                dataset_provenance=provenance, database=db,
+            )
+            reused = continue_investigation(
+                first["id"], dataset=measurements(31),
+                dataset_provenance=provenance, database=db,
+            )
+            contradicted = continue_investigation(
+                first["id"], dataset=measurements(33, scale=5),
+                dataset_provenance=provenance, database=db,
+            )
+
+        passing = next(
+            item for item in reproduced["validation"]["prior_hypothesis_rechecks"]["hypotheses"]
+            if item["relation"] == parent_law["relation"]
+        )
+        failing = next(
+            item for item in contradicted["validation"]["prior_hypothesis_rechecks"]["hypotheses"]
+            if item["relation"] == parent_law["relation"]
+        )
+        self.assertEqual(
+            reproduced["validation"]["prior_hypothesis_rechecks"]["independence_status"],
+            "caller_declared_independent",
+        )
+        self.assertTrue(reproduced["validation"]["independent_dataset_validation"])
+        self.assertEqual(
+            reproduced["validation"]["independence_basis"],
+            "Caller-supplied provenance metadata.",
+        )
+        self.assertFalse(
+            reproduced["validation"]["prior_hypothesis_rechecks"]["same_dataset_digest"]
+        )
+        self.assertTrue(
+            reused["validation"]["prior_hypothesis_rechecks"]["same_dataset_digest"]
+        )
+        self.assertEqual(
+            reused["validation"]["prior_hypothesis_rechecks"]["independence_status"],
+            "same_dataset_reused",
+        )
+        self.assertFalse(reused["validation"]["independent_dataset_validation"])
+        self.assertEqual(
+            reused["validation"]["independence_basis"],
+            "The continuation reuses the parent dataset digest.",
+        )
+        self.assertFalse(passing["coefficients_refit"])
+        self.assertEqual(passing["status"], "held_out_screen_pass")
+        self.assertLess(passing["held_out_median_relative_error"], 0.02)
+        self.assertEqual(failing["status"], "held_out_screen_fail")
+        self.assertGreater(failing["held_out_median_relative_error"], 0.02)
+        self.assertIn(
+            "Prior equation coefficients were not refit",
+            render_markdown(reproduced),
+        )
 
     def test_mocked_source_run_labels_proposals_not_as_measurements(self):
         rng = np.random.default_rng(44)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import html
 import json
 import math
 import os
@@ -741,12 +742,28 @@ def _dataset_digest(result, original_input=None):
 
 
 def _column_snapshot(dataset, units=None, limit=10000):
-    if not isinstance(dataset, dict):
+    items = dataset if isinstance(dataset, (list, tuple)) else [dataset]
+    if not items:
         return None
-    columns = {str(name): np.asarray(values).tolist() for name, values in dataset.items()}
-    lengths = {len(values) for values in columns.values() if isinstance(values, list)}
-    if len(lengths) != 1 or (lengths and next(iter(lengths)) > limit):
-        return None
+    experiment_columns = []
+    total_rows = 0
+    for item in items:
+        if isinstance(item, (str, os.PathLike)):
+            table = engine._read_csv_table(os.fspath(item))
+        elif isinstance(item, dict) or (
+            hasattr(item, "to_dict") and hasattr(item, "columns")
+        ):
+            table = engine._table_from(item)
+        else:
+            return None
+        columns = {str(name): np.asarray(values).tolist() for name, values in table.items()}
+        lengths = {len(values) for values in columns.values() if isinstance(values, list)}
+        if len(lengths) != 1:
+            return None
+        total_rows += next(iter(lengths), 0)
+        if total_rows > limit:
+            return None
+        experiment_columns.append(columns)
 
     def clean(value):
         if isinstance(value, list):
@@ -759,22 +776,39 @@ def _column_snapshot(dataset, units=None, limit=10000):
             return value
         return str(value)
 
-    return {"columns": {name: clean(values) for name, values in columns.items()},
-            "units": dict(units or {})}
+    if len(experiment_columns) == 1:
+        return {
+            "columns": {
+                name: clean(values) for name, values in experiment_columns[0].items()
+            },
+            "units": dict(units or {}),
+        }
+    return {
+        "experiments": [
+            {"columns": {name: clean(values) for name, values in columns.items()}}
+            for columns in experiment_columns
+        ],
+        "units": dict(units or {}),
+    }
 
 
 def _restore_snapshot(snapshot):
-    restored = {}
-    for name, values in snapshot.get("columns", {}).items():
-        if isinstance(values, list) and all(
-            value is None or isinstance(value, (int, float, bool)) for value in values
-        ):
-            restored[name] = np.asarray(
-                [np.nan if value is None else float(value) for value in values], dtype=float
-            )
-        else:
-            restored[name] = np.asarray(values)
-    return restored
+    def restore_columns(columns):
+        restored = {}
+        for name, values in columns.items():
+            if isinstance(values, list) and all(
+                value is None or isinstance(value, (int, float, bool)) for value in values
+            ):
+                restored[name] = np.asarray(
+                    [np.nan if value is None else float(value) for value in values], dtype=float
+                )
+            else:
+                restored[name] = np.asarray(values)
+        return restored
+
+    if "experiments" in snapshot:
+        return [restore_columns(item["columns"]) for item in snapshot["experiments"]]
+    return restore_columns(snapshot.get("columns", {}))
 
 
 def _measurement_uncertainty_diagnostic(dataset, source_info):
@@ -983,6 +1017,7 @@ def _hypothesis_dict(entry, threshold):
     st = entry.stats
     return {
         "relation": entry.rel.text(),
+        "relation_model": engine.relation_to_dict(entry.rel),
         "implicit_form": entry.rel.implicit_text(),
         "classification": _candidate_classification(entry, threshold),
         "confidence": {
@@ -1007,6 +1042,201 @@ def _hypothesis_dict(entry, threshold):
         "limitations": list(entry.warn),
         "known_law_match": entry.cls == "KNOWN",
     }
+
+
+def _recheck_prior_hypotheses(prior_hypotheses, bundle, current_digest,
+                              parent_digest, dataset_provenance, threshold):
+    if prior_hypotheses is None:
+        return None
+    same_dataset = bool(parent_digest and current_digest == parent_digest)
+    declared_independence = dataset_provenance.get("independent_validation")
+    results = []
+    for hypothesis in prior_hypotheses:
+        item = {
+            "relation": hypothesis.get("relation", "unavailable"),
+            "parent_classification": hypothesis.get("classification"),
+            "coefficients_refit": False,
+            "validation_strategy": bundle.validation_strategy,
+        }
+        model = hypothesis.get("relation_model")
+        if not isinstance(model, dict):
+            item.update(
+                status="unavailable",
+                reason="The prior report has no serialized equation for fixed-model testing.",
+            )
+            results.append(item)
+            continue
+        relation = engine.relation_from_dict(model)
+        missing = sorted(relation.variables() - set(bundle.full.cols))
+        if missing:
+            item.update(
+                status="unavailable",
+                missing_variables=missing,
+                reason="The continuation evidence does not contain every variable in this equation.",
+            )
+            results.append(item)
+            continue
+        stats = engine.evaluate_relation(relation, bundle)
+        dimensions = engine.dim_status(relation, bundle)
+        test_error = stats["test"]
+        dimensionally_inconsistent = dimensions.startswith("INCONSISTENT")
+        passes_screen = math.isfinite(test_error) and test_error <= threshold
+        item.update(
+            status=(
+                "dimensionally_inconsistent" if dimensionally_inconsistent else
+                "held_out_screen_pass" if passes_screen else "held_out_screen_fail"
+            ),
+            held_out_median_relative_error=test_error,
+            maximum_validation_experiment_error=stats["max_exp"],
+            comparison_threshold=threshold,
+            dimensions=dimensions,
+            passes_screen=bool(passes_screen and not dimensionally_inconsistent),
+        )
+        results.append(item)
+    return {
+        "status": "completed" if results else "no_prior_hypotheses",
+        "parent_dataset_sha256": parent_digest,
+        "continuation_dataset_sha256": current_digest,
+        "same_dataset_digest": same_dataset,
+        "independence_status": (
+            "same_dataset_reused" if same_dataset else
+            "caller_declared_independent" if declared_independence is True else
+            "caller_declared_dependent" if declared_independence is False else
+            "not_established"
+        ),
+        "independence_reason": dataset_provenance.get("independence_reason"),
+        "interpretation": (
+            "Prior equations were evaluated with saved coefficients unchanged on the continuation "
+            "run's final holdout. A passing screen is not confirmation of a new physical law."
+        ),
+        "hypotheses": results,
+    }
+
+
+def _prediction_visualizations(entries, bundle, run_id, units=None, max_models=3, max_points=500):
+    units = units or {}
+    visualizations = []
+    for index, entry in enumerate(entries[:max_models], start=1):
+        observed = np.asarray(entry.rel.lhs.eval(bundle.test.cols), dtype=float)
+        predicted = np.asarray(entry.rel.rhs_value(bundle.test.cols), dtype=float)
+        valid = np.isfinite(observed) & np.isfinite(predicted)
+        rows = np.flatnonzero(valid)
+        if not rows.size:
+            continue
+        if rows.size > max_points:
+            rows = rows[np.linspace(0, rows.size - 1, max_points, dtype=int)]
+        lhs_variable = entry.rel.lhs_var() if entry.rel.is_explicit() else None
+        axis_unit = units.get(lhs_variable) if lhs_variable else None
+        unit_suffix = f" ({axis_unit})" if axis_unit else ""
+        visualizations.append({
+            "type": "observed_vs_predicted",
+            "title": f"Observed vs predicted: {entry.rel.text()}",
+            "file": f"phy_research_{run_id}_prediction_{index}.svg",
+            "relation": entry.rel.text(),
+            "description": (
+                "Observed left-hand-side values and predictions from unchanged fitted "
+                "coefficients on the final holdout; the diagonal indicates equality."
+            ),
+            "x_axis": f"Observed {entry.rel.lhs.text()}{unit_suffix}",
+            "y_axis": f"Predicted right-hand side{unit_suffix}",
+            "holdout_rows": int(bundle.test.n),
+            "plotted_points": int(rows.size),
+            "points": [
+                {"observed": float(observed[row]), "predicted": float(predicted[row])}
+                for row in rows
+            ],
+        })
+    return visualizations
+
+
+def render_prediction_svg(visualization, width=720, height=640):
+    points = visualization.get("points", [])
+    if not points:
+        raise ValueError("An observed-versus-predicted plot needs finite data points")
+    try:
+        observed = np.asarray([point["observed"] for point in points], dtype=float)
+        predicted = np.asarray([point["predicted"] for point in points], dtype=float)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Plot points must contain numeric observed and predicted values") from exc
+    if (observed.ndim != 1 or predicted.ndim != 1 or len(observed) != len(predicted)
+            or not np.all(np.isfinite(observed)) or not np.all(np.isfinite(predicted))):
+        raise ValueError("Plot coordinates must be finite one-dimensional values")
+
+    left, right, top, bottom = 82, 24, 58, 72
+    plot_width = plot_height = min(width - left - right, height - top - bottom)
+    low = float(min(np.min(observed), np.min(predicted)))
+    high = float(max(np.max(observed), np.max(predicted)))
+    span = high - low
+    padding = 0.06 * span if span > 0 else max(abs(low) * 0.06, 1.0)
+    low, high = low - padding, high + padding
+
+    def x_pixel(value):
+        return left + (value - low) / (high - low) * plot_width
+
+    def y_pixel(value):
+        return top + plot_height - (value - low) / (high - low) * plot_height
+
+    grid = []
+    for index in range(6):
+        value = low + (high - low) * index / 5
+        x, y = x_pixel(value), y_pixel(value)
+        label = f"{value:.3g}"
+        grid.append(
+            f'<line x1="{left}" y1="{y:.2f}" x2="{left + plot_width}" '
+            f'y2="{y:.2f}" stroke="#d8dee8"/>'
+            f'<line x1="{x:.2f}" y1="{top}" x2="{x:.2f}" '
+            f'y2="{top + plot_height}" stroke="#edf0f4"/>'
+            f'<text x="{left - 10}" y="{y + 4:.2f}" text-anchor="end" '
+            f'font-size="12">{label}</text>'
+            f'<text x="{x:.2f}" y="{top + plot_height + 20}" text-anchor="middle" '
+            f'font-size="12">{label}</text>'
+        )
+    circles = [
+        f'<circle cx="{x_pixel(x):.2f}" cy="{y_pixel(y):.2f}" r="3.5" '
+        'fill="#2878b5" fill-opacity="0.72"/>'
+        for x, y in zip(observed, predicted)
+    ]
+    title = html.escape(str(visualization.get("title", "Observed vs predicted")))
+    x_label = html.escape(str(visualization.get("x_axis", "Observed")))
+    y_label = html.escape(str(visualization.get("y_axis", "Predicted")))
+    diagonal = (
+        f'<line x1="{x_pixel(low):.2f}" y1="{y_pixel(low):.2f}" '
+        f'x2="{x_pixel(high):.2f}" y2="{y_pixel(high):.2f}" '
+        'stroke="#b33b3b" stroke-width="1.5" stroke-dasharray="6 4"/>'
+    )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img" aria-label="{title}">'
+        '<rect width="100%" height="100%" fill="white"/>'
+        f'<text x="{width / 2:.2f}" y="28" text-anchor="middle" font-size="16">{title}</text>'
+        + "".join(grid)
+        + diagonal
+        + "".join(circles)
+        + f'<line x1="{left}" y1="{top + plot_height}" x2="{left + plot_width}" '
+        f'y2="{top + plot_height}" stroke="#222"/>'
+        + f'<text x="{left + plot_width / 2:.2f}" y="{height - 20}" '
+        f'text-anchor="middle" font-size="14">{x_label}</text>'
+        + f'<text x="20" y="{top + plot_height / 2:.2f}" '
+        f'transform="rotate(-90 20 {top + plot_height / 2:.2f})" '
+        f'text-anchor="middle" font-size="14">{y_label}</text>'
+        '</svg>'
+    )
+
+
+def _write_visualization_files(report, directory):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(report.get("id", ""))) or "report"
+    written = []
+    for index, visualization in enumerate(report.get("visualizations", []), start=1):
+        if visualization.get("type") != "observed_vs_predicted":
+            continue
+        filename = f"phy_research_{safe_id}_prediction_{index}.svg"
+        visualization["file"] = filename
+        path = directory / filename
+        path.write_text(render_prediction_svg(visualization), encoding="utf-8")
+        written.append(path)
+    return written
 
 
 def _average_ranks(values):
@@ -1178,7 +1408,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                       database="phy_research.sqlite3", memory=None, seed=42,
                       accept_err=0.02, arxiv_query=None, progress=None,
                       parent_run_id=None, inherited_provenance=None, outputs=None,
-                      dataset_provenance=None, measurement_uncertainties=None):
+                      dataset_provenance=None, measurement_uncertainties=None,
+                      prior_hypotheses=None, parent_dataset_sha256=None):
     """Execute a bounded evidence → discovery → validation → report workflow."""
     if not 0 < accept_err < 1:
         raise ValueError("accept_err must be between 0 and 1")
@@ -1314,8 +1545,16 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                 ],
             },
             "hypotheses": [],
-            "validation": {"status": "not_run",
-                           "measurement_uncertainty": {"status": "not_run"}},
+            "validation": {
+                "status": "not_run",
+                "measurement_uncertainty": {"status": "not_run"},
+                **({
+                    "prior_hypothesis_rechecks": {
+                        "status": "unavailable",
+                        "reason": "No continuation dataset was available to test the prior equations.",
+                    },
+                } if prior_hypotheses is not None else {}),
+            },
             "experiment_plan": {"status": "blocked",
                                 "reason": "A candidate model and empirical ranges are required.",
                                 "performed": False},
@@ -1397,6 +1636,24 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         domain=field, commit=not non_independent_data, accept_err=accept_err,
     )
     digest, digest_scope = _dataset_digest(result, dataset)
+    prior_hypothesis_rechecks = _recheck_prior_hypotheses(
+        prior_hypotheses, result.bundle, digest, parent_dataset_sha256,
+        dataset_provenance, accept_err,
+    )
+    same_parent_dataset = bool(parent_dataset_sha256 and digest == parent_dataset_sha256)
+    if nasa_data or same_parent_dataset:
+        independent_validation = False
+        independence_basis = (
+            "The continuation reuses the parent dataset digest."
+            if same_parent_dataset else
+            "NASA catalog parameters are not treated as independent measurements."
+        )
+    elif "independent_validation" in dataset_provenance:
+        independent_validation = dataset_provenance["independent_validation"]
+        independence_basis = "Caller-supplied provenance metadata."
+    else:
+        independent_validation = None
+        independence_basis = "Independence was not established from the supplied metadata."
     data_variables = set(result.bundle.variables)
     catalog_models = []
     for claim, relation in known_claims:
@@ -1519,6 +1776,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "source": "user-provided local dataset",
             "files": [str(Path(p).resolve()) for p in paths],
             "sha256": digest, "digest_scope": digest_scope,
+            "source_file_sha256": digest,
         }
     else:
         source_info = {"source": "user-provided in-memory dataset", "sha256": digest,
@@ -1716,19 +1974,24 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     notify("validation", f"evaluated {len(hypotheses)} candidates; final holdout was not used for selection")
     status = "analysis_complete" if hypotheses else "inconclusive"
     snapshot_units = units or (source_info.get("columns", {}) if source_info else {})
+    input_snapshot = _column_snapshot(dataset, snapshot_units)
+    visualizations = _prediction_visualizations(
+        result.entries, result.bundle, run_id, snapshot_units
+    )
     report = {
         "schema_version": 1, "id": run_id, "parent_run_id": parent_run_id,
         "created_at": _utc_now(),
         "question": question, "field": field, "status": status,
         "background": references, "gap": gap, "hypotheses": hypotheses,
+        "visualizations": visualizations,
         "validation": {
             "status": "completed" if hypotheses else "no_candidates",
             "strategy": result.bundle.validation_strategy,
             "final_holdout_used_for_selection": False,
-            "independent_dataset_validation": (
-                False if nasa_data else "not established from dataset metadata"
-            ),
+            "independent_dataset_validation": independent_validation,
+            "independence_basis": independence_basis,
             "measurement_uncertainty": uncertainty_diagnostic,
+            "prior_hypothesis_rechecks": prior_hypothesis_rechecks,
             "catalog_model_comparisons": catalog_models,
             "acceptance_error_threshold": accept_err,
             "rows": int(result.bundle.full.n),
@@ -1741,7 +2004,11 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                     "units": snapshot_units,
                     "rows": int(result.bundle.full.n), "experiments": int(result.bundle.full.n_exp),
                     "sha256": digest, "digest_scope": digest_scope,
-                    "snapshot": _column_snapshot(dataset, snapshot_units),
+                    "snapshot": input_snapshot,
+                    "snapshot_status": (
+                        "available" if input_snapshot is not None
+                        else "omitted_above_row_limit_or_unsupported"
+                    ),
                     "measurement_uncertainties": uncertainty_input,
                     "measurement_uncertainties_sha256": uncertainty_digest},
         "literature_metadata": literature, "notes": notes, "events": events + [
@@ -1802,11 +2069,21 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
     inherited = None
     if dataset is not None and source:
         raise ValueError("Choose either a new local dataset or an external source, not both")
+    new_evidence_supplied = dataset is not None or source is not None
     reuse_previous = dataset is None and source is None
     if reuse_previous:
         old_data = previous.get("dataset", {})
         snapshot = old_data.get("snapshot")
         if snapshot:
+            paths = old_data.get("provenance", {}).get("files", [])
+            original_file_digest = old_data.get("provenance", {}).get(
+                "source_file_sha256"
+            )
+            if (paths and original_file_digest and all(Path(path).is_file() for path in paths)
+                    and _file_set_digest(paths) != original_file_digest):
+                raise ValueError(
+                    "A prior input file changed since the saved run; supply the intended dataset explicitly."
+                )
             dataset = _restore_snapshot(snapshot)
             units = units or snapshot.get("units") or old_data.get("units")
             inherited = old_data.get("provenance")
@@ -1853,6 +2130,10 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
         outputs=outputs,
         dataset_provenance=dataset_provenance,
         measurement_uncertainties=measurement_uncertainties,
+        prior_hypotheses=(
+            previous.get("hypotheses", []) if new_evidence_supplied else None
+        ),
+        parent_dataset_sha256=previous.get("dataset", {}).get("sha256"),
         parent_run_id=run_id, inherited_provenance=inherited,
     )
 
@@ -1893,7 +2174,12 @@ def render_markdown(report):
         f"- SHA-256: `{dataset.get('sha256')}`",
         f"- Digest scope: {dataset.get('digest_scope', 'not available')}",
         f"- Units: `{dataset.get('units', {})}`",
+        f"- Saved input snapshot: `{dataset.get('snapshot_status', 'not available')}`",
     ]
+    if dataset.get("snapshot_status") == "omitted_above_row_limit_or_unsupported":
+        lines.append(
+            "- Snapshot unavailable; re-running requires access to the unchanged original input file(s)."
+        )
     if dataset.get("provenance", {}).get("url"):
         lines.append(f"- Retrieved from: {dataset['provenance']['url']}")
     lines += ["", "## Competing hypotheses and validation", ""]
@@ -1906,6 +2192,22 @@ def render_markdown(report):
                          f"{format_percent(val['held_out_median_relative_error'])} | {val['dimensions']} |")
     else:
         lines.append("No hypotheses were generated; the workflow did not fabricate evidence.")
+    prediction_plots = [
+        item for item in report.get("visualizations", [])
+        if item.get("type") == "observed_vs_predicted"
+    ]
+    if prediction_plots:
+        lines += ["", "## Final-holdout prediction plots", ""]
+        for plot in prediction_plots:
+            title = str(plot.get("title", "Observed vs predicted"))
+            filename = Path(str(plot.get("file", ""))).name
+            lines += [
+                f"### {title}", "",
+                f"![{title}]({filename})", "",
+                plot.get("description", ""),
+                f"Plotted {plot['plotted_points']} of {plot['holdout_rows']} final-holdout rows.",
+                "",
+            ]
     lines += ["", "## Validation protocol", "",
               f"- Strategy: {report.get('validation', {}).get('strategy', 'not run')}",
               "- The final holdout was not used for candidate selection.",
@@ -1947,6 +2249,34 @@ def render_markdown(report):
         lines.append(
             f"- {uncertainty.get('reason', 'Per-observation uncertainties were unavailable.')}"
         )
+    rechecks = report.get("validation", {}).get("prior_hypothesis_rechecks")
+    if rechecks:
+        lines += [
+            "", "## Prior hypotheses tested on continuation evidence", "",
+            f"- Evidence independence: `{rechecks.get('independence_status', 'not established')}`.",
+            f"- Same dataset digest as parent: `{rechecks.get('same_dataset_digest', 'not available')}`.",
+        ]
+        if rechecks.get("hypotheses"):
+            lines += [
+                "- Prior equation coefficients were not refit; this is a held-out screen, not confirmation.",
+                "",
+                "| Prior relationship | Result | Held-out error | Threshold |",
+                "|---|---|---:|---:|",
+            ]
+            for item in rechecks["hypotheses"]:
+                lines.append(
+                    f"| `{item['relation']}` | `{item['status']}` | "
+                    f"{format_percent(item.get('held_out_median_relative_error'))} | "
+                    f"{format_percent(item.get('comparison_threshold'))} |"
+                )
+        else:
+            lines.append(
+                f"- {rechecks.get('reason', 'No prior hypotheses were available for rechecking.')}"
+            )
+        if rechecks.get("independence_reason"):
+            lines.append(f"- Independence note: {rechecks['independence_reason']}")
+        if rechecks.get("interpretation"):
+            lines.append(f"- {rechecks['interpretation']}")
     lines += ["", "## Proposed next experiment", "",
               f"- Status: {report['experiment_plan']['status']}",
               f"- Target: {report['experiment_plan'].get('target_to_measure', 'not specified')}",
@@ -2088,6 +2418,7 @@ def main(argv=None):
         )
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        _write_visualization_files(report, out_dir)
         md_path = out_dir / f"phy_research_{report['id']}.md"
         json_path = out_dir / f"phy_research_{report['id']}.json"
         md_path.write_text(render_markdown(report), encoding="utf-8")
@@ -2119,6 +2450,7 @@ def main(argv=None):
             parser.error(str(exc))
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        _write_visualization_files(report, out_dir)
         md_path = out_dir / f"phy_research_{report['id']}.md"
         json_path = out_dir / f"phy_research_{report['id']}.json"
         md_path.write_text(render_markdown(report), encoding="utf-8")
@@ -2152,7 +2484,12 @@ def main(argv=None):
         report, indent=2, allow_nan=False
     )
     if args.out:
-        Path(args.out).write_text(content, encoding="utf-8")
+        output_path = Path(args.out)
+        if args.format == "md":
+            _write_visualization_files(report, output_path.parent)
+            content = render_markdown(report)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(content, encoding="utf-8")
     else:
         print(content)
     return 0

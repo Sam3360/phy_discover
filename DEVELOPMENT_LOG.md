@@ -37,12 +37,23 @@
   data, saved values/digests for reproducibility and continuation, plus a full-dataset standardized
   residual diagnostic. Explicitly diagnostic-only; it does not affect model fitting, hypothesis
   selection, or acceptance and is not an independent goodness-of-fit test.
+- Serialized fitted equation structures in reports and added continuation-time checks of prior
+  equations with coefficients held fixed on the new dataset's untouched final holdout. The report
+  distinguishes same-dataset reuse, caller-declared independence/dependence, and unestablished
+  independence; these checks never refit or promote the prior classification.
+- Persist bounded snapshots for supported in-memory and local tabular inputs (up to 10,000 total
+  rows), preserving multi-file experiment grouping. Continuations can use these snapshots after
+  source files are removed; when the files remain, their original byte digest is still checked.
+  Reports explicitly mark inputs whose snapshots were omitted.
+- Generate up to three observed-versus-predicted SVG scatter plots from the untouched final holdout.
+  The report JSON retains plotted coordinates, Markdown links the charts, and CLI start/continue
+  and Markdown export write SVG files beside their reports.
 - The pinned CMS dimuon example includes a reproducible descriptive SVG histogram with counts,
   binning, and an explicit caveat that the visualization is not a significance analysis.
 
 ### Verified
 
-- The full test suite passes: 33 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 35 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, provenance-aware memory reuse/commit safeguards, and competing-model
@@ -55,6 +66,13 @@
   arrays, and a paired run verifying identical candidate classifications and validation metrics
   with versus without supplied uncertainties; a CLI integration test verifies JSON input and
   report persistence.
+- Fixed-equation continuation checks are exercised on separate synthetic samples and a deliberately
+  changed force scale, verifying both held-out pass/fail behavior, unchanged coefficients, and
+  refusal to call a reused digest independent.
+- Multi-file CSV snapshots are exercised by deleting all original experiment files before
+  continuation and verifying the saved experiment count and held-out-experiment strategy.
+- SVG output is checked as XML and its rendered point count is tested against the final-holdout
+  plot data; a CLI integration test verifies the linked SVG artifact is written.
 - A live NASA retrieval attempt could not resolve the external endpoint in this environment. No
   actual NASA data or paper metadata were retrieved, and no empirical discovery is claimed.
 
@@ -99,7 +117,8 @@
 - Experiment proposals are not instrument-aware, and no physical experiment has been run.
 - Autonomous investigations can be started and continued manually; there is no background
   scheduler or durable unattended research queue.
-- General investigation reports do not yet generate plots; the pinned CMS example includes only a
-  descriptive histogram, and PDF output is unavailable. Broad real-data benchmarks and the
+- General reports currently generate only observed-versus-predicted plots for up to three
+  candidates; residual distributions, broader visualizations, and PDF output are unavailable.
+  The pinned CMS example includes a separate descriptive histogram. Broad real-data benchmarks and the
   requested end-to-end demonstration with traceable, independent experimental evidence remain
   outstanding pending access to suitable data and network retrieval.
