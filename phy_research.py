@@ -30,6 +30,15 @@ import numpy as np
 import phy_discover as engine
 
 
+class RuntimeBudgetExhausted(RuntimeError):
+    """Raised when a bounded research invocation reaches its time limit."""
+
+
+def _check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RuntimeBudgetExhausted("Research time budget exhausted")
+
+
 _DEFAULT_LAWS = (
     {
         "id": "newton-second-law",
@@ -415,6 +424,10 @@ class ResearchRepository:
                     selection_json TEXT NOT NULL DEFAULT '{}',
                     investigation_id TEXT,
                     detail TEXT,
+                    task_kind TEXT NOT NULL DEFAULT 'catalog_check',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    outcome_json TEXT NOT NULL DEFAULT '{}',
+                    parent_investigation_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE (autonomous_run_id, ordinal)
@@ -459,6 +472,15 @@ class ResearchRepository:
                     "ALTER TABLE claims ADD COLUMN review_status "
                     "TEXT NOT NULL DEFAULT 'curated'"
                 )
+            task_columns = {row["name"] for row in db.execute("PRAGMA table_info(autonomous_tasks)")}
+            for name, definition in (
+                ("task_kind", "TEXT NOT NULL DEFAULT 'catalog_check'"),
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("outcome_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("parent_investigation_id", "TEXT"),
+            ):
+                if name not in task_columns:
+                    db.execute(f"ALTER TABLE autonomous_tasks ADD COLUMN {name} {definition}")
 
     def seed_builtin_knowledge(self):
         with self.connect() as db:
@@ -825,21 +847,54 @@ class ResearchRepository:
 
     def create_autonomous_run(self, run_id, field, budget, tasks):
         created_at = _utc_now()
+        budget = dict(budget)
+        budget.setdefault("created_at", created_at)
         with self.connect() as db:
             db.execute(
                 "INSERT INTO autonomous_runs VALUES (?,?,?,?,?,?)",
                 (run_id, created_at, field, "queued",
-                 json.dumps(budget, sort_keys=True), "{}"),
+                 json.dumps(_json_safe(budget), sort_keys=True), "{}"),
             )
             for ordinal, item in enumerate(tasks):
                 db.execute(
                     """INSERT INTO autonomous_tasks
                        (task_id,autonomous_run_id,ordinal,field,claim_id,question,status,
-                        selection_json,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                        selection_json,task_kind,parent_investigation_id,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (str(uuid.uuid4()), run_id, ordinal, field, item["claim_id"],
-                     item["question"], "queued", "{}", created_at, created_at),
+                     item["question"], "queued", "{}",
+                     item.get("task_kind", "catalog_check"),
+                     item.get("parent_investigation_id"), created_at, created_at),
                 )
+
+    def add_autonomous_task(self, run_id, field, claim_id, question,
+                            task_kind="follow_up", parent_investigation_id=None):
+        """Append one queued task; returns its ordinal or None for a duplicate."""
+        with self.connect() as db:
+            duplicate = db.execute(
+                """SELECT 1 FROM autonomous_tasks
+                   WHERE autonomous_run_id=? AND claim_id=? AND task_kind=?
+                     AND (question=? OR (parent_investigation_id IS NOT NULL
+                                         AND parent_investigation_id=?))""",
+                (run_id, claim_id, task_kind, question, parent_investigation_id),
+            ).fetchone()
+            if duplicate:
+                return None
+            row = db.execute(
+                "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM autonomous_tasks "
+                "WHERE autonomous_run_id=?", (run_id,),
+            ).fetchone()
+            ordinal = int(row[0])
+            now = _utc_now()
+            db.execute(
+                """INSERT INTO autonomous_tasks
+                   (task_id,autonomous_run_id,ordinal,field,claim_id,question,status,
+                    selection_json,task_kind,parent_investigation_id,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (str(uuid.uuid4()), run_id, ordinal, field, claim_id, question,
+                 "queued", "{}", task_kind, parent_investigation_id, now, now),
+            )
+        return ordinal
 
     def update_autonomous_run(self, run_id, status, summary):
         with self.connect() as db:
@@ -848,15 +903,41 @@ class ResearchRepository:
                 (status, json.dumps(_json_safe(summary), sort_keys=True, allow_nan=False), run_id),
             )
 
-    def update_autonomous_task(self, run_id, ordinal, status, selection=None,
-                               investigation_id=None, detail=None):
+    def update_autonomous_budget(self, run_id, budget):
         with self.connect() as db:
             db.execute(
+                "UPDATE autonomous_runs SET budget_json=? WHERE autonomous_run_id=?",
+                (json.dumps(_json_safe(budget), sort_keys=True), run_id),
+            )
+
+    def update_autonomous_task(self, run_id, ordinal, status=None, selection=None,
+                               investigation_id=None, detail=None, outcome=None,
+                               attempts=None, increment_attempts=False):
+        """Update the given task fields; None leaves a field unchanged."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM autonomous_tasks WHERE autonomous_run_id=? AND ordinal=?",
+                (run_id, ordinal),
+            ).fetchone()
+            if row is None:
+                return
+            new_status = row["status"] if status is None else status
+            new_selection = (row["selection_json"] if selection is None else
+                             json.dumps(_json_safe(selection), sort_keys=True))
+            new_investigation = (row["investigation_id"] if investigation_id is None
+                                 else investigation_id)
+            new_detail = row["detail"] if detail is None else detail
+            new_outcome = (row["outcome_json"] if outcome is None else
+                           json.dumps(_json_safe(outcome), sort_keys=True))
+            new_attempts = (int(row["attempts"]) + (1 if increment_attempts else 0)
+                            if attempts is None else int(attempts))
+            db.execute(
                 """UPDATE autonomous_tasks
-                   SET status=?,selection_json=?,investigation_id=?,detail=?,updated_at=?
+                   SET status=?,selection_json=?,investigation_id=?,detail=?,outcome_json=?,
+                       attempts=?,updated_at=?
                    WHERE autonomous_run_id=? AND ordinal=?""",
-                (status, json.dumps(_json_safe(selection or {}), sort_keys=True),
-                 investigation_id, detail, _utc_now(), run_id, ordinal),
+                (new_status, new_selection, new_investigation, new_detail, new_outcome,
+                 new_attempts, _utc_now(), run_id, ordinal),
             )
 
     def get_autonomous_run(self, run_id):
@@ -874,20 +955,36 @@ class ResearchRepository:
         result["budget"] = json.loads(result.pop("budget_json"))
         result["summary"] = json.loads(result.pop("summary_json"))
         result["tasks"] = [{
-            **dict(task), "selection": json.loads(task["selection_json"]),
+            **dict(task),
+            "selection": json.loads(task["selection_json"] or "{}"),
+            "outcome": json.loads(task["outcome_json"] or "{}"),
         } for task in tasks]
         for task in result["tasks"]:
             task.pop("selection_json", None)
+            task.pop("outcome_json", None)
         return result
 
-    def autonomous_attempts(self, field, claim_id):
+    def autonomous_attempts(self, field, claim_id, exclude_run_id=None):
         with self.connect() as db:
-            rows = db.execute(
-                """SELECT t.status FROM autonomous_tasks t
-                   WHERE lower(t.field)=lower(?) AND t.claim_id=?""",
-                (field, claim_id),
-            ).fetchall()
-        return len(rows), any(row["status"] == "completed" for row in rows)
+            if exclude_run_id:
+                rows = db.execute(
+                    """SELECT t.status FROM autonomous_tasks t
+                       WHERE lower(t.field)=lower(?) AND t.claim_id=?
+                         AND t.autonomous_run_id<>?""",
+                    (field, claim_id, exclude_run_id),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT t.status FROM autonomous_tasks t
+                       WHERE lower(t.field)=lower(?) AND t.claim_id=?""",
+                    (field, claim_id),
+                ).fetchall()
+        failed_or_inconclusive = sum(
+            1 for row in rows if row["status"] in ("failed", "inconclusive")
+        )
+        return len(rows), any(row["status"] == "completed" for row in rows), \
+            any(row["status"] in ("queued", "running") for row in rows), \
+            failed_or_inconclusive
 
     @staticmethod
     def _claim_dict(row):
@@ -902,7 +999,8 @@ class ResearchRepository:
                        "metadata": json.loads(row["source_metadata_json"])},
         }
 
-    def relation_for(self, claim):
+    @staticmethod
+    def relation_for(claim):
         if claim.get("review_status") == "unreviewed":
             return None
         rel = claim["relation"]
@@ -1831,8 +1929,13 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                       accept_err=0.02, arxiv_query=None, progress=None,
                       parent_run_id=None, inherited_provenance=None, outputs=None,
                       dataset_provenance=None, measurement_uncertainties=None,
-                      prior_hypotheses=None, parent_dataset_sha256=None):
-    """Execute a bounded evidence → discovery → validation → report workflow."""
+                      prior_hypotheses=None, parent_dataset_sha256=None,
+                      deadline=None):
+    """Execute a bounded evidence → discovery → validation → report workflow.
+
+    `deadline` is a `time.monotonic()` value; when reached, the run raises
+    RuntimeBudgetExhausted instead of saving a partial report.
+    """
     if not 0 < accept_err < 1:
         raise ValueError("accept_err must be between 0 and 1")
     if outputs is not None:
@@ -1880,6 +1983,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         if progress is not None:
             progress(stage, detail)
 
+    _check_deadline(deadline)
     repo = ResearchRepository(database)
     run_id = str(uuid.uuid4())
     events = []
@@ -1901,6 +2005,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
 
     source_info = None
     notes = []
+    _check_deadline(deadline)
     if source == "nasa-exoplanets":
         notify("evidence", "querying NASA Exoplanet Archive TAP")
         try:
@@ -1952,6 +2057,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         source_info["external_provenance"] = _json_safe(dataset_provenance)
 
     literature = None
+    _check_deadline(deadline)
     if arxiv_query:
         notify("literature", "retrieving arXiv metadata; papers will not be treated as reviewed claims")
         try:
@@ -2068,11 +2174,20 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         engine_data = [os.fspath(item) if isinstance(item, os.PathLike) else item
                        for item in dataset]
     notify("analysis", "running candidate search with an untouched final holdout")
-    result = engine.discover(
-        engine_data, outputs=engine_outputs, dims=dims, base_dims=base_dims, known=known,
-        seed=seed, verbose=False, priors=False, memory=memory, name=question[:80],
-        domain=field, commit=not non_independent_data, accept_err=accept_err,
-    )
+    _check_deadline(deadline)
+    if deadline is not None:
+        engine.set_deadline(max(0.0, deadline - time.monotonic()))
+    try:
+        result = engine.discover(
+            engine_data, outputs=engine_outputs, dims=dims, base_dims=base_dims, known=known,
+            seed=seed, verbose=False, priors=False, memory=memory, name=question[:80],
+            domain=field, commit=not non_independent_data, accept_err=accept_err,
+        )
+    except engine.DiscoveryCancelled as exc:
+        raise RuntimeBudgetExhausted("Discovery engine time budget exhausted") from exc
+    finally:
+        if deadline is not None:
+            engine.clear_deadline()
     digest, digest_scope = _dataset_digest(result, dataset)
     prior_hypothesis_rechecks = _recheck_prior_hypotheses(
         prior_hypotheses, result.bundle, digest, parent_dataset_sha256,
@@ -2208,7 +2323,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     if source_info:
         source_info["sha256"] = digest
         source_info["digest_scope"] = digest_scope
-    elif isinstance(dataset, (str, os.PathLike, list, tuple)):
+    elif (isinstance(dataset, (str, os.PathLike))
+          or (isinstance(dataset, (list, tuple)) and dataset
+              and all(isinstance(item, (str, os.PathLike)) for item in dataset))):
         paths = [dataset] if isinstance(dataset, (str, os.PathLike)) else list(dataset)
         source_info = {
             "source": "user-provided local dataset",
@@ -2584,7 +2701,8 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
     )
 
 
-def _find_local_dataset_for_claim(claim, directory, recursive=False, max_files=200):
+def _find_local_dataset_for_claim(claim, directory, recursive=False, max_files=200,
+                                  exclude_digests=None):
     relation = ResearchRepository.relation_for(claim)
     if relation is None:
         return None
@@ -2623,16 +2741,42 @@ def _find_local_dataset_for_claim(claim, directory, recursive=False, max_files=2
         groups.setdefault(signature, []).append(os.fspath(path))
     if not groups:
         return None
-    signature, dataset_paths = min(
-        groups.items(), key=lambda item: (-len(item[1]), item[0])
+    excluded = set(exclude_digests or ())
+    candidates = []
+    for signature, dataset_paths in groups.items():
+        try:
+            digest = _file_set_digest(dataset_paths)
+        except OSError:
+            continue
+        if digest in excluded:
+            continue
+        candidates.append((signature, dataset_paths, digest))
+    if not candidates:
+        return None
+    signature, dataset_paths, digest = min(
+        candidates, key=lambda item: (-len(item[1]), item[0])
     )
     return {
         "kind": "local_csv",
-        "dataset": dataset_paths,
+        "dataset_paths": dataset_paths,
         "units": {variable: expected_units[variable] for variable in required},
         "outputs": [relation.lhs_var()] if relation.is_explicit() else None,
         "matched_schema": list(signature),
+        "candidate_sha256": digest,
     }
+
+
+def _load_local_unit_dataset(paths):
+    """Load unit-header CSVs with plain variable names, one experiment per file."""
+    tables = []
+    for path in paths:
+        raw = engine._read_csv_table(os.fspath(path))
+        table = {}
+        for header, values in raw.items():
+            name, _ = engine.split_header(header)
+            table[name] = values
+        tables.append(table)
+    return tables
 
 
 def _simulate_claim_data(claim, seed, experiments=3, rows_per_experiment=72,
@@ -2662,13 +2806,16 @@ def _simulate_claim_data(claim, seed, experiments=3, rows_per_experiment=72,
     return generated
 
 
-def _autonomous_selection(claim, data_directory, recursive, simulate_missing, seed):
-    local = _find_local_dataset_for_claim(claim, data_directory, recursive)
+def _autonomous_selection(claim, data_directory, recursive, simulate_missing, seed,
+                          task_kind="catalog_check", exclude_digests=None):
+    local = _find_local_dataset_for_claim(
+        claim, data_directory, recursive, exclude_digests=exclude_digests
+    )
     if local:
         return local
-    if claim["id"] == "kepler-third-law":
+    if claim["id"] == "kepler-third-law" and task_kind == "catalog_check":
         return {"kind": "nasa-exoplanets", "source": "nasa-exoplanets", "outputs": ["P"]}
-    if simulate_missing:
+    if simulate_missing and task_kind == "catalog_check":
         synthetic = _simulate_claim_data(claim, seed)
         if synthetic is not None:
             return {
@@ -2688,60 +2835,267 @@ def _autonomous_selection(claim, data_directory, recursive, simulate_missing, se
                     "rows_per_experiment": 72,
                     "relative_noise_standard_deviation": 0.01,
                     "independent_experimental_evidence": False,
+                    "limitations": (
+                        "The synthetic response was generated from the same catalog equation "
+                        "being tested; it is a software check, not physical evidence."
+                    ),
                 },
             }
-    return {
-        "kind": "missing_evidence",
-        "reason": (
+    if task_kind == "follow_up":
+        reason = (
+            "No local unit-compatible dataset distinct from the parent dataset was available "
+            "for this follow-up; the parent dataset is not reused as new evidence, and "
+            "simulations are not used for follow-up tasks."
+        )
+    else:
+        reason = (
             "No unit-compatible local CSV, supported remote source, or simulatable reviewed "
             "equation was available."
+        )
+    return {"kind": "missing_evidence", "reason": reason}
+
+
+def _public_selection(selection):
+    """Selection record without large in-memory arrays, safe to store as JSON."""
+    public = dict(selection)
+    if public.get("kind") == "simulated":
+        experiments = selection.get("dataset") or []
+        public.pop("dataset", None)
+        public["simulated_experiments"] = len(experiments)
+        public["simulated_rows"] = sum(
+            len(next(iter(experiment.values()))) for experiment in experiments if experiment
+        )
+    return public
+
+
+def _follow_up_question(report):
+    gap = report.get("gap") or {}
+    candidate = gap.get("testable_question")
+    if not isinstance(candidate, str) or not candidate.strip():
+        missing = gap.get("missing_evidence") or []
+        candidate = missing[0] if missing else None
+    if not candidate:
+        plan = report.get("experiment_plan") or {}
+        if plan.get("status") == "proposed" and plan.get("settings"):
+            candidate = (
+                "Measure the proposed settings and check whether the outcome supports or "
+                "falsifies the candidate model."
+            )
+    if not candidate:
+        return None
+    candidate = str(candidate).strip()
+    if report.get("dataset", {}).get("data_kind") == "simulated":
+        return (
+            "Obtain independent non-simulated evidence for this follow-up: " + candidate
+        )
+    return candidate
+
+
+def _autonomous_outcome(claim, task, report, selection):
+    validation = report.get("validation", {})
+    gap = report.get("gap", {})
+    return {
+        "claim_id": claim["id"],
+        "claim_title": claim["title"],
+        "question": task["question"],
+        "task_kind": task.get("task_kind", "catalog_check"),
+        "status": "completed" if report["status"] == "analysis_complete" else "inconclusive",
+        "investigation_id": report["id"],
+        "investigation_status": report["status"],
+        "data_kind": report.get("dataset", {}).get("data_kind", "none"),
+        "gap_status": gap.get("status"),
+        "conclusion": gap.get("summary"),
+        "independent_dataset_validation": validation.get("independent_dataset_validation"),
+        "independence_basis": validation.get("independence_basis"),
+        "experiment_plan_status": report.get("experiment_plan", {}).get("status"),
+        "measurement_uncertainty_status": validation.get(
+            "measurement_uncertainty", {}
+        ).get("status"),
+        "hypotheses": [
+            {
+                "relation": hypothesis.get("relation"),
+                "classification": hypothesis.get("classification"),
+                "held_out_median_relative_error": hypothesis.get("validation", {}).get(
+                    "held_out_median_relative_error"
+                ),
+                "dimensions": hypothesis.get("validation", {}).get("dimensions"),
+            }
+            for hypothesis in report.get("hypotheses", [])[:5]
+        ],
+        "catalog_models": [
+            {
+                "id": model.get("id"),
+                "title": model.get("title"),
+                "classification": model.get("classification"),
+                "held_out_error": model.get("held_out_error"),
+                "dimensions": model.get("dimensions"),
+            }
+            for model in validation.get("catalog_model_comparisons", [])
+        ],
+        "simulation": (
+            selection.get("simulation") if selection.get("kind") == "simulated" else None
         ),
+        "selection_kind": selection.get("kind"),
     }
 
 
+def _autonomous_task_summary(task):
+    outcome = task.get("outcome") or {}
+    selection = task.get("selection") or {}
+    return {
+        "ordinal": task["ordinal"],
+        "claim_id": task["claim_id"],
+        "claim_title": outcome.get("claim_title", task["claim_id"]),
+        "question": task["question"],
+        "task_kind": task.get("task_kind", "catalog_check"),
+        "status": task["status"],
+        "attempts": int(task.get("attempts", 0)),
+        "investigation_id": task.get("investigation_id"),
+        "investigation_status": outcome.get("investigation_status"),
+        "data_kind": outcome.get("data_kind"),
+        "gap_status": outcome.get("gap_status"),
+        "conclusion": outcome.get("conclusion"),
+        "follow_up_question": outcome.get("follow_up_question"),
+        "follow_up_queued": outcome.get("follow_up_queued", False),
+        "parent_investigation_id": task.get("parent_investigation_id"),
+        "selection_kind": selection.get("kind") or outcome.get("selection_kind"),
+        "detail": task.get("detail"),
+        "error": outcome.get("error"),
+        "retryable": outcome.get("retryable", False),
+        "independent_dataset_validation": outcome.get("independent_dataset_validation"),
+        "experiment_plan_status": outcome.get("experiment_plan_status"),
+        "measurement_uncertainty_status": outcome.get("measurement_uncertainty_status"),
+        "simulation": outcome.get("simulation"),
+        "hypotheses": outcome.get("hypotheses", []),
+        "catalog_models": outcome.get("catalog_models", []),
+    }
+
+
+def _write_autonomous_reports(summary, repository, out_dir):
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(summary["autonomous_run_id"])) or "run"
+    written_reports = []
+    seen = set()
+    for task in summary["tasks"]:
+        investigation_id = task.get("investigation_id")
+        if not investigation_id or investigation_id in seen:
+            continue
+        seen.add(investigation_id)
+        report = repository.get_investigation(investigation_id)
+        if report is None:
+            continue
+        _write_visualization_files(report, out)
+        safe_inv = re.sub(r"[^A-Za-z0-9_-]", "", str(investigation_id)) or "report"
+        md_path = out / f"phy_research_{safe_inv}.md"
+        json_path = out / f"phy_research_{safe_inv}.json"
+        md_path.write_text(render_markdown(report), encoding="utf-8")
+        json_path.write_text(
+            json.dumps(report, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8"
+        )
+        written_reports.append({
+            "investigation_id": investigation_id,
+            "markdown": str(md_path),
+            "json": str(json_path),
+        })
+    md_path = out / f"autonomous_{safe_id}.md"
+    json_path = out / f"autonomous_{safe_id}.json"
+    summary["outputs"] = {
+        "summary_markdown": str(md_path),
+        "summary_json": str(json_path),
+        "investigation_reports": written_reports,
+    }
+    md_path.write_text(render_autonomous_markdown(summary), encoding="utf-8")
+    json_path.write_text(
+        json.dumps(_json_safe(summary), indent=2, sort_keys=True, allow_nan=False),
+        encoding="utf-8",
+    )
+    return summary["outputs"]
+
+
 def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
-                            data_directory=".", recursive=False, simulate_missing=True,
+                            data_directory=None, recursive=None, simulate_missing=None,
                             database="phy_research.sqlite3", memory=None, seed=42,
-                            progress=None, resume_run_id=None):
-    """Run a bounded, persistent survey of sourced equations and available evidence."""
+                            progress=None, resume_run_id=None, question=None,
+                            out_dir=None, max_follow_ups=3):
+    """Run a bounded, persistent queue of sourced-model investigations.
+
+    Each invocation runs at most `max_cycles` tasks within `runtime_seconds`. Tasks,
+    attempts, outcomes and follow-ups are stored in SQLite so a later invocation can
+    resume. Simulation is off unless `simulate_missing` is true, and simulated evidence
+    is always labelled as such.
+    """
     if not 1 <= int(max_cycles) <= 20:
         raise ValueError("max_cycles must be between 1 and 20")
     if not 1 <= float(runtime_seconds) <= 3600:
         raise ValueError("runtime_seconds must be between 1 and 3600")
+    if not 0 <= int(max_follow_ups) <= 10:
+        raise ValueError("max_follow_ups must be between 0 and 10")
     repository = ResearchRepository(database)
+
     if resume_run_id:
         run = repository.get_autonomous_run(resume_run_id)
         if run is None:
             raise ValueError(f"Autonomous research run not found: {resume_run_id}")
         run_id = resume_run_id
         field = run["field"]
-        budget = run["budget"]
-        queued = [task for task in run["tasks"] if task["status"] in ("queued", "running")]
-        for task in queued:
+        budget = dict(run["budget"])
+        budget["max_cycles_per_invocation"] = int(max_cycles)
+        budget["runtime_seconds_per_invocation"] = float(runtime_seconds)
+        if data_directory is not None:
+            budget["data_directory"] = str(Path(data_directory).expanduser().resolve())
+        if recursive is not None:
+            budget["recursive"] = bool(recursive)
+        if simulate_missing is not None:
+            budget["simulate_missing"] = bool(simulate_missing)
+        if seed is not None and int(seed) != 42:
+            budget["seed"] = int(seed)
+        if question is not None:
+            budget["question"] = question
+        if max_follow_ups is not None and int(max_follow_ups) != 3:
+            budget["max_follow_ups"] = int(max_follow_ups)
+        repository.update_autonomous_budget(run_id, budget)
+        previous_summary = run.get("summary") or {}
+        invocations = int(previous_summary.get("invocations", 0)) + 1
+        for task in run["tasks"]:
             if task["status"] == "running":
                 repository.update_autonomous_task(
                     run_id, task["ordinal"], "queued",
-                    detail="Recovered an interrupted task for bounded retry.",
+                    detail="Recovered an interrupted task; it returned to the queue.",
+                )
+            elif (task["status"] == "failed"
+                  and (task.get("outcome") or {}).get("retryable")
+                  and int(task.get("attempts", 0)) < 2):
+                repository.update_autonomous_task(
+                    run_id, task["ordinal"], "queued",
+                    detail="Requeued a transient failure for its bounded retry.",
                 )
     else:
+        invocations = 1
         run_id = str(uuid.uuid4())
         budget = {
             "max_cycles_per_invocation": int(max_cycles),
             "runtime_seconds_per_invocation": float(runtime_seconds),
-            "data_directory": str(Path(data_directory).expanduser().resolve()),
+            "data_directory": str(Path(data_directory or ".").expanduser().resolve()),
             "recursive": bool(recursive),
             "simulate_missing": bool(simulate_missing),
             "seed": int(seed),
+            "question": question,
+            "max_follow_ups": int(max_follow_ups),
         }
-        claims = [
-            claim for claim in repository.search("", field=field, limit=100)
-            if claim.get("review_status") in ("curated", "reviewed")
-            and repository.relation_for(claim) is not None
-        ]
+        claims = repository.search(question or "", field=field, limit=100)
+        if question and not claims:
+            claims = repository.search("", field=field, limit=100)
         queue = []
         for claim in claims:
-            attempts, completed = repository.autonomous_attempts(field, claim["id"])
-            if completed or attempts >= 3:
+            if claim.get("review_status") not in ("curated", "reviewed"):
+                continue
+            if repository.relation_for(claim) is None:
+                continue
+            total, completed, active, failed = repository.autonomous_attempts(
+                claim["field"], claim["id"]
+            )
+            if active or completed or failed >= 3:
                 continue
             queue.append({
                 "claim_id": claim["id"],
@@ -2749,51 +3103,124 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                     f"Evaluate the sourced model {claim['title']!r} in {claim['field']} "
                     "using available evidence; distinguish simulation from measurement."
                 ),
+                "task_kind": "catalog_check",
             })
         repository.create_autonomous_run(run_id, field, budget, queue)
-        queued = repository.get_autonomous_run(run_id)["tasks"]
 
-    max_tasks = int(budget["max_cycles_per_invocation"])
     deadline = time.monotonic() + float(budget["runtime_seconds_per_invocation"])
+    max_tasks = int(budget["max_cycles_per_invocation"])
     summary = {
         "autonomous_run_id": run_id,
         "field": field,
+        "question": budget.get("question"),
         "status": "running",
         "budget": budget,
+        "invocations": invocations,
         "tasks": [],
+        "follow_up_queue": [],
         "stopping_condition": None,
+        "data_provenance_categories": {},
+        "investigation_reports": [],
         "limitations": [
-            "Automatic source retrieval is currently available only for the NASA exoplanet catalog; "
-            "other fields use unit-matched local CSVs or clearly marked simulations.",
-            "Simulated data are generated from the very catalog equation being assessed and are "
-            "software stress tests, not independent evidence for physical laws.",
-            "Source and knowledge selection is bounded to the local reviewed catalog and does not "
-            "claim to have searched the full scientific literature.",
+            "Automatic remote retrieval is currently available only for the NASA exoplanet "
+            "catalog; other fields use unit-matched local CSVs or clearly labelled simulations.",
+            "Simulated data are generated from the very catalog equation being assessed. They "
+            "are software checks, not independent evidence for physical laws, and are disabled "
+            "unless simulation is explicitly enabled.",
+            "Source and knowledge selection is bounded to the local reviewed catalog and does "
+            "not claim to have searched the full scientific literature.",
+            "Follow-up tasks are queued with the parent claim; they need new unit-compatible "
+            "evidence and never reuse the parent dataset as independent confirmation.",
         ],
     }
-    repository.update_autonomous_run(run_id, "running", summary)
+
+    def current_run():
+        return repository.get_autonomous_run(run_id)
+
+    def refresh_summary(status="running"):
+        tasks = current_run()["tasks"]
+        summary["tasks"] = [_autonomous_task_summary(task) for task in tasks]
+        summary["follow_up_queue"] = [{
+            "ordinal": task["ordinal"],
+            "claim_id": task["claim_id"],
+            "claim_title": task["outcome"].get("claim_title", task["claim_id"]),
+            "question": task["question"],
+            "parent_investigation_id": task.get("parent_investigation_id"),
+        } for task in tasks
+            if task.get("task_kind") == "follow_up" and task["status"] == "queued"]
+        categories = {}
+        for task in tasks:
+            kind = task["outcome"].get("data_kind")
+            if kind:
+                categories[kind] = categories.get(kind, 0) + 1
+        summary["data_provenance_categories"] = categories
+        summary["investigation_reports"] = [{
+            "investigation_id": task["investigation_id"],
+            "claim_id": task["claim_id"],
+            "data_kind": task["outcome"].get("data_kind"),
+            "investigation_status": task["outcome"].get("investigation_status"),
+            "gap_status": task["outcome"].get("gap_status"),
+        } for task in tasks if task.get("investigation_id")]
+        summary["status"] = status
+        summary["updated_at"] = _utc_now()
+        repository.update_autonomous_run(run_id, status, summary)
+
+    refresh_summary("running")
     cycles = 0
-    for task in queued:
+    stopping = None
+    while True:
         if cycles >= max_tasks:
-            summary["stopping_condition"] = "maximum cycles reached"
+            stopping = "maximum cycles reached"
             break
         if time.monotonic() >= deadline:
-            summary["stopping_condition"] = "runtime budget exhausted"
+            stopping = "runtime budget exhausted"
             break
+        queued = [task for task in current_run()["tasks"] if task["status"] == "queued"]
+        if not queued:
+            stopping = "no eligible queued tasks remain"
+            break
+        task = queued[0]
+        ordinal = task["ordinal"]
+        task_kind = task.get("task_kind", "catalog_check")
         claim = repository.get_claim(task["claim_id"])
         if claim is None:
             repository.update_autonomous_task(
-                run_id, task["ordinal"], "failed", detail="Catalog claim disappeared."
+                run_id, ordinal, "failed",
+                outcome={
+                    "claim_id": task["claim_id"],
+                    "question": task["question"],
+                    "task_kind": task_kind,
+                    "error": "Catalog claim disappeared.",
+                    "retryable": False,
+                },
+                detail="Catalog claim disappeared.",
             )
+            cycles += 1
+            refresh_summary("running")
             continue
-        selection_seed = int(budget["seed"]) + int(task["ordinal"])
-        selection = _autonomous_selection(
-            claim, budget["data_directory"], budget["recursive"],
-            budget["simulate_missing"], selection_seed,
-        )
         repository.update_autonomous_task(
-            run_id, task["ordinal"], "running", selection=selection,
+            run_id, ordinal, "running", increment_attempts=True
         )
+        parent_report = (
+            repository.get_investigation(task["parent_investigation_id"])
+            if task.get("parent_investigation_id") else None
+        )
+        exclude_digests = set()
+        if parent_report:
+            parent_dataset = parent_report.get("dataset", {})
+            if parent_dataset.get("sha256"):
+                exclude_digests.add(parent_dataset["sha256"])
+            external = parent_dataset.get("provenance", {}).get("external_provenance", {})
+            if external.get("source_files_sha256"):
+                exclude_digests.add(external["source_files_sha256"])
+        selection_seed = int(budget["seed"]) + int(ordinal)
+        selection = _autonomous_selection(
+            claim, budget["data_directory"], budget.get("recursive", False),
+            budget.get("simulate_missing", False), selection_seed,
+            task_kind=task_kind, exclude_digests=exclude_digests,
+        )
+        stored_selection = _public_selection(selection)
+        repository.update_autonomous_task(run_id, ordinal, "running", selection=stored_selection)
         if progress:
             progress(
                 "selection",
@@ -2819,14 +3246,36 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                 "simulation": selection["simulation"],
             }
         elif selection["kind"] == "local_csv":
+            try:
+                dataset = _load_local_unit_dataset(selection["dataset_paths"])
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                repository.update_autonomous_task(
+                    run_id, ordinal, "failed", selection=stored_selection,
+                    outcome={
+                        "claim_id": claim["id"], "claim_title": claim["title"],
+                        "question": task["question"], "task_kind": task_kind,
+                        "status": "failed", "selection_kind": "local_csv",
+                        "error": f"Selected local dataset could not be read: {exc}",
+                        "error_type": type(exc).__name__, "retryable": False,
+                    },
+                    detail=f"Selected local dataset could not be read: {exc}",
+                )
+                cycles += 1
+                refresh_summary("running")
+                continue
             provenance = {
-                "citation": "Local CSV selected automatically by exact variable and unit headers.",
+                "citation": (
+                    "Local CSV selected automatically by exact variable and unit headers: "
+                    + ", ".join(selection["dataset_paths"])
+                ),
                 "data_kind": "user_provided_unclassified",
+                "source_files": list(selection["dataset_paths"]),
+                "source_files_sha256": selection.get("candidate_sha256"),
             }
         elif selection["kind"] == "missing_evidence":
             dataset = None
         try:
-            arxiv_query = claim["title"] if cycles == 0 else None
+            arxiv_query = claim["title"] if (task_kind == "catalog_check" and cycles == 0) else None
             report = run_investigation(
                 task["question"], field=claim["field"], dataset=dataset, units=units,
                 source=source, database=database, memory=memory,
@@ -2837,17 +3286,51 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                     (lambda stage, detail: progress(stage, detail))
                     if progress else None
                 ),
+                deadline=deadline,
             )
-        except (OSError, ValueError, sqlite3.Error, urllib.error.URLError, TimeoutError) as exc:
+        except RuntimeBudgetExhausted as exc:
             repository.update_autonomous_task(
-                run_id, task["ordinal"], "failed", selection=selection, detail=str(exc)
+                run_id, ordinal, "queued",
+                detail="Time budget exhausted during the task; it returned to the queue.",
             )
-            summary["tasks"].append({
-                "claim_id": claim["id"], "question": task["question"],
-                "status": "failed", "selection": selection, "error": str(exc),
-            })
+            stopping = "runtime budget exhausted"
+            if progress:
+                progress("budget", str(exc))
+            break
+        except (ValueError, sqlite3.Error, OSError, urllib.error.URLError, TimeoutError) as exc:
+            retryable = isinstance(exc, (urllib.error.URLError, TimeoutError))
+            repository.update_autonomous_task(
+                run_id, ordinal, "failed", selection=stored_selection,
+                outcome={
+                    "claim_id": claim["id"], "claim_title": claim["title"],
+                    "question": task["question"], "task_kind": task_kind,
+                    "status": "failed", "selection_kind": selection.get("kind"),
+                    "error": str(exc), "error_type": type(exc).__name__,
+                    "retryable": retryable,
+                },
+                detail=str(exc),
+            )
             cycles += 1
-            repository.update_autonomous_run(run_id, "running", summary)
+            refresh_summary("running")
+            if progress:
+                progress("task", f"{claim['title']}: failed ({exc})")
+            continue
+        except Exception as exc:
+            repository.update_autonomous_task(
+                run_id, ordinal, "failed", selection=stored_selection,
+                outcome={
+                    "claim_id": claim["id"], "claim_title": claim["title"],
+                    "question": task["question"], "task_kind": task_kind,
+                    "status": "failed", "selection_kind": selection.get("kind"),
+                    "error": str(exc), "error_type": type(exc).__name__,
+                    "retryable": False,
+                },
+                detail=str(exc),
+            )
+            cycles += 1
+            refresh_summary("running")
+            if progress:
+                progress("task", f"{claim['title']}: failed ({exc})")
             continue
         task_status = "completed" if report["status"] == "analysis_complete" else "inconclusive"
         detail = (
@@ -2855,20 +3338,27 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             if task_status == "completed" else
             selection.get("reason", "No usable evidence produced a validated analysis.")
         )
-        repository.update_autonomous_task(
-            run_id, task["ordinal"], task_status, selection=selection,
-            investigation_id=report["id"], detail=detail,
+        outcome = _autonomous_outcome(claim, task, report, stored_selection)
+        follow_up = _follow_up_question(report)
+        outcome["follow_up_question"] = follow_up
+        existing_follow_ups = sum(
+            1 for item in current_run()["tasks"] if item.get("task_kind") == "follow_up"
         )
-        summary["tasks"].append({
-            "claim_id": claim["id"], "claim_title": claim["title"],
-            "question": task["question"], "status": task_status,
-            "investigation_id": report["id"], "investigation_status": report["status"],
-            "data_kind": report.get("dataset", {}).get("data_kind", "none"),
-            "selection": selection,
-            "conclusion": report.get("gap", {}).get("summary"),
-        })
+        follow_up_ordinal = None
+        if (follow_up and task_kind == "catalog_check"
+                and existing_follow_ups < int(budget.get("max_follow_ups", 3))):
+            follow_up_ordinal = repository.add_autonomous_task(
+                run_id, claim["field"], claim["id"], follow_up,
+                task_kind="follow_up", parent_investigation_id=report["id"],
+            )
+        outcome["follow_up_queued"] = follow_up_ordinal is not None
+        outcome["follow_up_ordinal"] = follow_up_ordinal
+        repository.update_autonomous_task(
+            run_id, ordinal, task_status, selection=stored_selection,
+            investigation_id=report["id"], detail=detail, outcome=outcome,
+        )
         cycles += 1
-        repository.update_autonomous_run(run_id, "running", summary)
+        refresh_summary("running")
         if progress:
             progress(
                 "task",
@@ -2876,50 +3366,146 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                 f"{report.get('dataset', {}).get('data_kind', 'none')} evidence)",
             )
 
-    remaining = [
-        task for task in repository.get_autonomous_run(run_id)["tasks"]
-        if task["status"] in ("queued", "running")
-    ]
+    tasks = current_run()["tasks"]
+    remaining = [task for task in tasks if task["status"] in ("queued", "running")]
     if remaining:
-        summary["status"] = "paused"
-        if summary["stopping_condition"] is None:
-            summary["stopping_condition"] = "bounded invocation ended with queued work"
-    elif summary["tasks"] and all(task["status"] == "inconclusive" for task in summary["tasks"]):
-        summary["status"] = "inconclusive"
-        summary["stopping_condition"] = summary["stopping_condition"] or "no task established usable evidence"
+        status = "paused"
+        stopping = stopping or "bounded invocation ended with queued work"
     else:
-        summary["status"] = "completed"
-        summary["stopping_condition"] = summary["stopping_condition"] or "no eligible tasks remain"
-    repository.update_autonomous_run(run_id, summary["status"], summary)
+        statuses = [task["status"] for task in tasks]
+        if not statuses:
+            status = "completed"
+            stopping = stopping or (
+                "no eligible reviewed, machine-readable knowledge claims were queued"
+            )
+        elif any(item == "completed" for item in statuses):
+            status = "completed"
+            stopping = stopping or "all queued tasks finished"
+        elif any(item == "inconclusive" for item in statuses):
+            status = "inconclusive"
+            stopping = stopping or "no task established usable evidence"
+        else:
+            status = "failed"
+            stopping = stopping or "all queued tasks failed"
+    summary["stopping_condition"] = stopping
+    refresh_summary(status)
+    if out_dir:
+        summary["outputs"] = _write_autonomous_reports(summary, repository, out_dir)
+        repository.update_autonomous_run(run_id, status, summary)
     return summary
 
 
 def render_autonomous_markdown(summary):
     lines = [
-        f"# Autonomous research run {summary['autonomous_run_id']}", "",
+        f"# Autonomous research run {summary['autonomous_run_id']}",
+        "",
         f"- Field: `{summary['field']}`",
+    ]
+    if summary.get("question"):
+        lines.append(f"- Research focus: {summary['question']}")
+    lines += [
         f"- Status: `{summary['status']}`",
         f"- Stopping condition: {summary['stopping_condition']}",
-        f"- Budget: `{json.dumps(summary['budget'], sort_keys=True)}`", "",
-        "## Task outcomes", "",
+        f"- Invocation: {summary.get('invocations', 1)}",
+        f"- Budget: `{json.dumps(summary['budget'], sort_keys=True)}`",
+        "",
     ]
+    categories = summary.get("data_provenance_categories") or {}
+    lines += ["## Evidence provenance categories", ""]
+    if categories:
+        for kind, count in sorted(categories.items()):
+            lines.append(f"- `{kind}`: {count} task outcome(s)")
+    else:
+        lines.append("No investigation produced a dataset.")
+    lines += ["", "## Task outcomes", ""]
     if not summary["tasks"]:
         lines.append("No eligible reviewed, machine-readable knowledge claims were queued.")
     for task in summary["tasks"]:
         lines += [
-            f"### {task.get('claim_title', task['claim_id'])}", "",
+            f"### {task.get('ordinal', 0) + 1}. {task.get('claim_title', task['claim_id'])}",
+            "",
+            f"- Task kind: `{task.get('task_kind', 'catalog_check')}`",
             f"- Question: {task['question']}",
-            f"- Task status: `{task['status']}`",
-            f"- Evidence kind: `{task.get('data_kind', 'not available')}`",
+            f"- Task status: `{task['status']}` (attempts: {task.get('attempts', 0)})",
+            f"- Selected evidence kind: `{task.get('selection_kind') or 'not selected'}`",
+            f"- Data provenance category: `{task.get('data_kind') or 'not available'}`",
         ]
+        if task.get("parent_investigation_id"):
+            lines.append(f"- Parent investigation: `{task['parent_investigation_id']}`")
         if task.get("investigation_id"):
             lines.append(f"- Investigation: `{task['investigation_id']}`")
+        if task.get("independent_dataset_validation") is not None:
+            lines.append(
+                "- Independent dataset validation: "
+                f"`{str(task['independent_dataset_validation']).lower()}`"
+            )
+        if task.get("measurement_uncertainty_status"):
+            lines.append(
+                f"- Measurement-uncertainty diagnostic: `{task['measurement_uncertainty_status']}`"
+            )
+        if task.get("experiment_plan_status"):
+            lines.append(f"- Experiment plan: `{task['experiment_plan_status']}`")
         if task.get("conclusion"):
             lines.append(f"- Report conclusion: {task['conclusion']}")
+        if task.get("detail"):
+            lines.append(f"- Detail: {task['detail']}")
         if task.get("error"):
-            lines.append(f"- Error: {task['error']}")
+            retry_note = " (marked retryable)" if task.get("retryable") else ""
+            lines.append(f"- Error{retry_note}: {task['error']}")
+        if task.get("simulation"):
+            lines.append(
+                "- Simulation metadata: `"
+                + json.dumps(task["simulation"], sort_keys=True)
+                + "` — simulated data, not experimental evidence."
+            )
+        hypotheses = task.get("hypotheses") or []
+        if hypotheses:
+            lines += ["", "#### Candidate relationships", "",
+                      "| Relationship | Classification | Held-out error | Dimensions |",
+                      "|---|---|---:|---|"]
+            for item in hypotheses:
+                error = item.get("held_out_median_relative_error")
+                error_text = f"{error:.3%}" if isinstance(error, (int, float)) else "not finite"
+                lines.append(
+                    f"| `{item.get('relation')}` | `{item.get('classification')}` | "
+                    f"{error_text} | {item.get('dimensions')} |"
+                )
+        catalog_models = task.get("catalog_models") or []
+        if catalog_models:
+            lines += ["", "#### Catalog model comparison", "",
+                      "| Model | Classification | Held-out error | Dimensions |",
+                      "|---|---|---:|---|"]
+            for model in catalog_models:
+                error = model.get("held_out_error")
+                error_text = f"{error:.3%}" if isinstance(error, (int, float)) else "not finite"
+                lines.append(
+                    f"| {model.get('title') or model.get('id')} | "
+                    f"`{model.get('classification')}` | {error_text} | "
+                    f"{model.get('dimensions')} |"
+                )
+        if task.get("follow_up_question"):
+            queued = "queued" if task.get("follow_up_queued") else "not queued"
+            lines.append(f"- Follow-up question ({queued}): {task['follow_up_question']}")
         lines.append("")
-    lines += ["## Limits and scientific integrity", ""]
+    lines += ["## Follow-up queue", ""]
+    if summary.get("follow_up_queue"):
+        for item in summary["follow_up_queue"]:
+            lines.append(
+                f"- `{item['claim_id']}` ({item['claim_title']}): {item['question']} "
+                f"(parent investigation `{item.get('parent_investigation_id')}`)"
+            )
+    else:
+        lines.append("No follow-up tasks are queued.")
+    if summary.get("outputs"):
+        lines += ["", "## Output files", ""]
+        lines.append(f"- Markdown summary: `{summary['outputs']['summary_markdown']}`")
+        lines.append(f"- JSON summary: `{summary['outputs']['summary_json']}`")
+        for item in summary["outputs"].get("investigation_reports", []):
+            lines.append(
+                f"- Investigation `{item['investigation_id']}`: "
+                f"`{item['markdown']}`, `{item['json']}`"
+            )
+    lines += ["", "## Limits and scientific integrity", ""]
     lines.extend(f"- {item}" for item in summary["limitations"])
     return "\n".join(lines)
 
@@ -3238,6 +3824,49 @@ def main(argv=None):
     continuation.add_argument("--provenance", help="JSON file describing provenance for new evidence")
     continuation.add_argument("--uncertainties",
                               help="JSON mapping response variables to aligned 1-sigma uncertainty arrays")
+    autonomous = actions.add_parser(
+        "autonomous",
+        help="run or resume a bounded, persistent queue of sourced investigations",
+    )
+    autonomous.add_argument("--field", default="all", help="physics field to survey (default: all)")
+    autonomous.add_argument(
+        "--question",
+        help="optional research focus; also filters local sourced models when it matches",
+    )
+    autonomous.add_argument("--resume", metavar="RUN_ID", help="resume a saved autonomous run")
+    autonomous.add_argument(
+        "--data-dir",
+        help="directory scanned for unit-compatible CSV datasets (default: current directory)",
+    )
+    autonomous.add_argument(
+        "--recursive", action="store_true", default=None,
+        help="also scan sub-directories of --data-dir",
+    )
+    autonomous_simulation = autonomous.add_mutually_exclusive_group()
+    autonomous_simulation.add_argument(
+        "--simulate", dest="simulate", action="store_true", default=None,
+        help="allow clearly labelled simulated datasets for catalog checks when no data exist",
+    )
+    autonomous_simulation.add_argument(
+        "--no-simulate", dest="simulate", action="store_false",
+        help="never generate simulated datasets (default for new runs)",
+    )
+    autonomous.add_argument("--max-cycles", type=int, default=3,
+                            help="maximum investigations in this invocation (default: 3)")
+    autonomous.add_argument(
+        "--runtime-seconds", "--runtime", dest="runtime_seconds", type=float, default=180,
+        help="runtime limit for this invocation in seconds (default: 180)",
+    )
+    autonomous.add_argument("--max-follow-ups", type=int, default=3,
+                            help="maximum queued follow-up tasks per run (default: 3)")
+    autonomous.add_argument("--db", default="phy_research.sqlite3")
+    autonomous_memory = autonomous.add_mutually_exclusive_group()
+    autonomous_memory.add_argument("--memory", help="override the default field-specific memory file")
+    autonomous_memory.add_argument("--no-memory", action="store_true",
+                                   help="disable persistent formula-engine memory")
+    autonomous.add_argument("--out-dir", default=".", help="directory for run and investigation reports")
+    autonomous.add_argument("--seed", type=int, default=42)
+    autonomous.add_argument("--verbose", action="store_true", help="print stage progress")
     args = parser.parse_args(argv)
     repo = ResearchRepository(args.db)
 
@@ -3289,6 +3918,27 @@ def main(argv=None):
                 print(f"arXiv unavailable: {exc}", file=sys.stderr)
                 return 2
         return 0
+
+    if args.action == "autonomous":
+        progress = (
+            (lambda stage, detail: print(f"[{stage}] {detail}", flush=True))
+            if args.verbose else None
+        )
+        try:
+            summary = run_autonomous_research(
+                field=args.field, max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds, data_directory=args.data_dir,
+                recursive=args.recursive, simulate_missing=args.simulate,
+                database=args.db, memory=False if args.no_memory else args.memory,
+                seed=args.seed, progress=progress, resume_run_id=args.resume,
+                question=args.question, out_dir=args.out_dir,
+                max_follow_ups=args.max_follow_ups,
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(render_autonomous_markdown(summary))
+        print(f"\nSaved autonomous run {summary['autonomous_run_id']} in {args.out_dir}")
+        return 0 if summary["status"] == "completed" else 2
 
     if args.action == "start":
         dataset = args.dataset
