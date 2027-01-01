@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -20,6 +22,7 @@ from phy_research import (
     _experiment_plan,
     _residual_association_screen,
     continue_investigation,
+    main,
     render_markdown,
     run_investigation,
 )
@@ -618,6 +621,113 @@ class IntegratedResearchTests(unittest.TestCase):
         markdown = render_markdown(report)
         self.assertIn("Candidate separation: `no_competing_hypotheses`", markdown)
         self.assertIn("- Set `", markdown)
+
+    def test_local_response_uncertainties_are_aligned_and_diagnostic_only(self):
+        rng = np.random.default_rng(2027)
+        mass = np.exp(rng.uniform(np.log(0.5), np.log(8), 50))
+        acceleration = np.exp(rng.uniform(np.log(0.2), np.log(20), 50))
+        force = mass * acceleration + rng.normal(0, 0.02, 50)
+        force[0] = np.nan
+        data = {"F": force, "m": mass, "a": acceleration}
+        uncertainty = {"F": np.full(50, 0.1)}
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            first = run_investigation(
+                "Check force scaling with reported response errors.",
+                field="classical mechanics", dataset=data,
+                units={"F": "N", "m": "kg", "a": "m/s^2"},
+                outputs=["F"], measurement_uncertainties=uncertainty,
+                database=db, memory=False, seed=13,
+            )
+            second = continue_investigation(first["id"], database=db)
+            without_uncertainties = run_investigation(
+                "Check force scaling with reported response errors.",
+                field="classical mechanics", dataset=data,
+                units={"F": "N", "m": "kg", "a": "m/s^2"},
+                outputs=["F"], database=Path(directory) / "baseline.sqlite3",
+                memory=False, seed=13,
+            )
+
+        diagnostic = first["validation"]["measurement_uncertainty"]
+        force_diagnostic = next(
+            item for item in diagnostic["hypotheses"]
+            if item["response_variable"] == "F" and item["status"] == "diagnostic_only"
+        )
+        self.assertEqual(diagnostic["status"], "diagnostic_only")
+        self.assertFalse(diagnostic["used_for_fit_or_acceptance"])
+        self.assertEqual(force_diagnostic["rows_with_uncertainties"], 49)
+        self.assertEqual(len(first["dataset"]["measurement_uncertainties"]["F"]), 50)
+        self.assertEqual(
+            first["dataset"]["measurement_uncertainties_sha256"],
+            second["dataset"]["measurement_uncertainties_sha256"],
+        )
+        self.assertEqual(
+            second["validation"]["measurement_uncertainty"]["hypotheses"][0]
+            ["rows_with_uncertainties"], 49
+        )
+        self.assertEqual(
+            [(item["relation"], item["classification"]) for item in first["hypotheses"]],
+            [(item["relation"], item["classification"])
+             for item in without_uncertainties["hypotheses"]],
+        )
+        self.assertEqual(
+            [item["validation"] for item in first["hypotheses"]],
+            [item["validation"] for item in without_uncertainties["hypotheses"]],
+        )
+        self.assertIn(
+            "Full-dataset residual diagnostic",
+            render_markdown(first),
+        )
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            run_investigation(
+                "Reject zero uncertainty values.", dataset=data, outputs=["F"],
+                measurement_uncertainties={"F": [0.0] * 50},
+                database=Path(tempfile.gettempdir()) / "invalid-uncertainty.sqlite3",
+            )
+        with self.assertRaisesRegex(ValueError, "align with the raw dataset rows"):
+            run_investigation(
+                "Reject misaligned uncertainty values.", dataset=data, outputs=["F"],
+                measurement_uncertainties={"F": [0.1] * 49},
+                database=Path(tempfile.gettempdir()) / "invalid-uncertainty.sqlite3",
+            )
+
+    def test_cli_accepts_and_exports_local_response_uncertainties(self):
+        x = np.linspace(1, 4, 30)
+        dataset = {"F": 3 * x + 0.4, "x": x}
+        with tempfile.TemporaryDirectory() as directory:
+            data_path = Path(directory) / "measurements.csv"
+            uncertainty_path = Path(directory) / "uncertainties.json"
+            output_path = Path(directory) / "reports"
+            np.savetxt(
+                data_path, np.column_stack([dataset["F"], dataset["x"]]),
+                delimiter=",", header="F,x", comments="",
+            )
+            uncertainty_path.write_text(
+                json.dumps({"F": [0.2] * len(x)}), encoding="utf-8"
+            )
+            args = [
+                "research", "start", "--question", "Check a measured response.",
+                "--field", "mechanics", "--dataset", str(data_path),
+                "--outputs", "F", "--uncertainties", str(uncertainty_path),
+                "--db", str(Path(directory) / "research.sqlite3"),
+                "--no-memory", "--out-dir", str(output_path),
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                return_code = main(args)
+            reports = list(output_path.glob("*.json"))
+            self.assertEqual(return_code, 0)
+            self.assertEqual(len(reports), 1)
+            report = json.loads(reports[0].read_text(encoding="utf-8"))
+            self.assertEqual(
+                report["validation"]["measurement_uncertainty"]["status"],
+                "diagnostic_only",
+            )
+            self.assertEqual(
+                report["dataset"]["measurement_uncertainties_sha256"],
+                report["reproducibility"]["input_configuration"]
+                ["measurement_uncertainties_sha256"],
+            )
 
     def test_mocked_source_run_labels_proposals_not_as_measurements(self):
         rng = np.random.default_rng(44)
