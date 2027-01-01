@@ -2,10 +2,20 @@ import json
 import io
 import contextlib
 import http.client
+import tarfile
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from phy_literature import search_crossref, search_literature, search_openalex
+from phy_literature import (
+    analyze_literature,
+    inspect_paper,
+    retrieve_arxiv_source,
+    search_crossref,
+    search_literature,
+    search_openalex,
+)
 from phy_research import main
 
 
@@ -24,6 +34,80 @@ class _Response:
 
 
 class LiteratureMetadataTests(unittest.TestCase):
+    def test_literature_cache_returns_a_safe_cached_result(self):
+        paper = {
+            "primary_id": "10.1234/cached",
+            "title": "Cached result",
+            "authors": [],
+            "published": "2026",
+            "url": "https://doi.org/10.1234/cached",
+            "abstract": "We measured a result.",
+            "source": "Crossref",
+            "identifiers": {"doi": "10.1234/cached"},
+            "retrieval_time": "2027-01-01T00:00:00+00:00",
+            "review_status": "unreviewed",
+            "scientific_content_reviewed": False,
+            "content_status": "abstract_only",
+            "retrieval": {
+                "abstract_retrieved": True,
+                "full_text_retrieved": False,
+                "full_text_extracted": False,
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("phy_literature.search_crossref", return_value=[paper]), \
+                 patch("phy_literature.search_arxiv", return_value=[]), \
+                 patch("phy_literature.search_openalex", return_value=[]):
+                first = search_literature(
+                    "cached result",
+                    providers=("crossref",),
+                    cache_dir=directory,
+                )
+            with patch("phy_literature.search_crossref", side_effect=AssertionError("network used")):
+                second = search_literature(
+                    "cached result",
+                    providers=("crossref",),
+                    cache_dir=directory,
+                )
+        self.assertEqual(second["cache_status"], "cache_hit")
+        self.assertEqual(second["papers"][0]["primary_id"], "10.1234/cached")
+
+    def test_arxiv_source_extraction_records_hash_and_equations(self):
+        archive_buffer = io.BytesIO()
+        with tarfile.open(fileobj=archive_buffer, mode="w:gz") as archive:
+            tex = b"Abstract text.\n\\begin{equation}E = h f\\end{equation}"
+            info = tarfile.TarInfo("paper.tex")
+            info.size = len(tex)
+            archive.addfile(info, io.BytesIO(tex))
+        with patch("urllib.request.urlopen", return_value=_Response(archive_buffer.getvalue())):
+            result = retrieve_arxiv_source("2401.00001")
+        self.assertEqual(result["extraction_status"], "source_tex_extracted")
+        self.assertEqual(result["equations"], ["E = h f"])
+        self.assertTrue(result["content_sha256"])
+        self.assertFalse(result["scientific_content_reviewed"])
+
+    def test_abstract_claims_have_paper_provenance_and_review_boundary(self):
+        paper = {
+            "primary_id": "10.1234/provenance",
+            "title": "A Measured Result",
+            "url": "https://doi.org/10.1234/provenance",
+            "identifiers": {"doi": "10.1234/provenance"},
+            "abstract": "We measured a clear increase. The result is limited by small sample size.",
+            "retrieval_time": "2027-01-01T00:00:00+00:00",
+            "source": "Crossref",
+        }
+        analyzed = analyze_literature([paper])[0]
+        self.assertEqual(analyzed["content_status"], "abstract_only")
+        self.assertEqual(len(analyzed["abstract_claims"]), 2)
+        self.assertEqual(analyzed["abstract_claims"][0]["source_level"], "abstract")
+        self.assertEqual(
+            analyzed["abstract_claims"][0]["provenance"]["doi"],
+            "10.1234/provenance",
+        )
+        inspected = inspect_paper(analyzed)
+        self.assertFalse(inspected["scientific_content_reviewed"])
+        self.assertFalse(inspected["retrieval"]["full_text_retrieved"])
+
     def test_crossref_metadata_is_not_a_reviewed_claim(self):
         payload = json.dumps({
             "message": {
@@ -42,7 +126,7 @@ class LiteratureMetadataTests(unittest.TestCase):
         self.assertEqual(papers[0]["identifiers"]["doi"], "10.1234/example")
         self.assertEqual(papers[0]["source"], "Crossref")
         self.assertFalse(papers[0]["scientific_content_reviewed"])
-        self.assertEqual(papers[0]["content_status"], "metadata_only")
+        self.assertEqual(papers[0]["content_status"], "abstract_only")
 
     def test_openalex_reconstructs_abstract_and_identifiers(self):
         payload = json.dumps({

@@ -167,6 +167,37 @@ phy-discover research continue RUN_ID --source nasa-exoplanets
 phy-discover research autonomous --field "classical mechanics" --data-dir data/ --out-dir research/
 ```
 
+### Physics knowledge and constraint checks
+
+The physics knowledge engine extends the existing SQLite knowledge repository with explicit
+dimensional and unit checks. It does not treat numerical fit quality as physical validity:
+
+```bash
+phy-discover knowledge kepler --check-equations --constraints
+phy-discover knowledge "Newton second law" --check-equations --json
+phy-discover literature search "Kepler third law exoplanet"
+phy-discover literature inspect 2401.00001 --provider arxiv --retrieve-arxiv-source
+phy-discover literature search "Kepler third law" --providers crossref openalex --cache-dir phy_literature_cache
+```
+
+Constraint reports separate passed checks from checks that could not be performed. They cover
+machine-readable relation dimensions, variable unit parsing, assumptions, applicability,
+boundary conditions, and limiting cases. `literature inspect --retrieve-arxiv-source` retrieves
+open arXiv source where available and extracts `.tex`, `.txt`, or `.md` text and equations. A PDF
+that cannot be parsed by the dependency-free extractor is reported as inaccessible or
+unextracted, never as a full-paper review. Abstract sentences become traceable abstract claims;
+they are not promoted to established results or experimental evidence.
+
+The end-to-end physics knowledge example is:
+
+```bash
+python examples/physics_knowledge_demo.py
+```
+
+It retrieves the Kepler third-law entry, performs explicit constraint checks, attempts real
+literature and NASA provider retrieval, and reports unavailable stages without fabricating
+observations or a scientific discovery.
+
 ### Autonomous research runs
 
 `research autonomous` creates or resumes a persistent SQLite-backed queue of investigations
@@ -252,7 +283,7 @@ retried when the project is resumed.
 
 ### Literature metadata discovery
 
-The knowledge command can retrieve metadata-only references from arXiv, Crossref, and OpenAlex:
+The knowledge command can retrieve metadata or abstracts from arXiv, Crossref, and OpenAlex:
 
 ```bash
 phy-discover knowledge "river discharge gage height" \
