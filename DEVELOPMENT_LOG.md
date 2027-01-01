@@ -1,5 +1,78 @@
 # Development log
 
+## Autonomous scientific dataset discovery milestone
+
+### Implemented
+
+- Added `phy_datasets.py`, a separate pluggable dataset discovery layer: `DatasetQuery`,
+  `DatasetCandidate`, `DatasetPayload`, `DatasetAdapter`, relevance assessment with explicit
+  reasons/warnings/rejections, structural validation, hash-verified raw-byte cache, and a
+  `DatasetRegistry` that records provider errors and continues with other providers.
+- Implemented two working public adapters with no API key:
+  - `usgs-nwis`: searches active USGS NWIS sites by hydrology parameter keywords and state, then
+    downloads recent instantaneous values (discharge, gage height, water temperature,
+    precipitation). Rows are labelled `observed` and provisional; no per-observation
+    uncertainties are supplied; `elapsed_hours` is marked as a derived time index.
+  - `nasa-exoplanet-archive`: searches the TAP `pscomppars` table for catalogue period,
+    semi-major axis, and stellar mass. Rows are labelled `catalogue`, flagged derived and
+    non-independent; they cannot update discovery memory.
+- Added `phy-discover datasets providers|search|investigate`. `search` explains candidate
+  decisions; `investigate` retrieves the best accepted candidate, validates structure, records
+  URL/time/licence/attribution/SHA-256, and runs the investigation workflow.
+- Integrated the registry into `research autonomous`: new runs search providers when local CSV
+  and URL evidence are unavailable (`--no-discover` disables; `--dataset-cache-dir` sets the
+  cache). Selection records candidate decisions, rejections, provider errors, and structural
+  validation in task outcomes and Markdown/JSON summaries. Follow-ups exclude the parent
+  provider dataset key, URL, and content digest.
+- Evidence classes preserved: USGS `observed`, NASA `catalogue`, local/URL CSV
+  `user_provided_unclassified`, generated data `simulated`. Downloading a dataset does not set
+  independent validation.
+
+### Verified
+
+- `python -m unittest discover -s tests` passes: 66 tests (64 run, 2 live tests skipped unless
+  `PHY_LIVE_TESTS=1`). `tests/test_datasets.py` covers registration, RDB and JSON parsing,
+  metadata, download hash, cache hits and tampered-cache refetch, unit mismatch rejection,
+  relevance ranking/rejection, invalid/incomplete datasets, network failure handling, rate
+  limiting, provenance preservation, autonomous discovery selection, follow-up exclusion, and
+  the CLI.
+- `PHY_LIVE_TESTS=1 python -m unittest tests.test_datasets.DatasetLiveTests` passes both live
+  checks on 2027-01-01: USGS RI site search and IV fetch, and NASA TAP fetch (60-row test cap).
+- Live CLI checks in a temporary folder on 2027-01-01:
+  - `datasets search --question "river discharge and gage height" --field "fluid mechanics"
+    --provider usgs-nwis --state RI --limit 2` returned two accepted USGS sites.
+  - `datasets investigate --question "relationship between river discharge and gage height"
+    --field "fluid mechanics" --provider usgs-nwis --state RI --limit 1` retrieved site
+    `01106000` (280 rows, numeric columns `discharge`, `gage_height`, `elapsed_hours`; raw
+    content SHA-256 `80b59027f69ab5458f5212fd8305a967e56087505bc3085a564448150e631fec`),
+    validated it, wrote reports, and completed an `analysis_complete` investigation. Candidate
+    fits were reported as `candidate_requires_literature_review`, not as new physics or
+    independent validation.
+  - NASA `pscomppars` live fetch returned 1500 rows (SHA-256 prefix `fdbe5ad1a0effc38`); a second
+    fetch used the cache with the same hash.
+- `python -m py_compile phy_discover.py phy_research.py phy_datasets.py` succeeds.
+- Live results are time-dependent and are software retrieval checks, not scientific validation.
+
+### Provider checks that did not become adapters
+
+- NOAA NCEI CDO needs an API token (HTTP 400 without one); not tested with credentials.
+- CERN Open Data records API is reachable but metadata responses are very large and files are
+  mostly ROOT/JSON/AOD; no small unit-labelled tabular path was verified.
+- NIST RMM API is reachable; tested query returned no records and no unit-labelled tabular
+  endpoint was verified.
+- ESA Gaia TAP returned HTML for the tested query in this environment; not verified.
+
+### Remaining limitations
+
+- USGS discovery is limited to hydrology parameters and a bounded state/site/time window; the
+  default state `RI` is a documented placeholder when the question names no US state.
+- Relevance scoring is a small transparent heuristic, not semantic search or statistical power.
+- NASA generic discovery declares day/AU/solar-mass units and is rejected for SI-unit claims;
+  the direct Kepler path remains separate.
+- Downloaded observed time series may be strongly autocorrelated; a low held-out error on one
+  short series is not independent confirmation.
+- No literature claim extraction, no background scheduler, and no automatic URL guessing.
+
 ## Independent review follow-up and remote dataset adapter
 
 ### Review outcome
