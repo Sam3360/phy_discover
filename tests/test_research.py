@@ -312,7 +312,14 @@ class IntegratedResearchTests(unittest.TestCase):
                 dataset=data, units=units, database=db, seed=7,
             )
             second = continue_investigation(first["id"], database=db)
-            history = ResearchRepository(db).history(5)
+            repository = ResearchRepository(db)
+            history = repository.history(5)
+            searchable = repository.search_investigations(
+                "newton", field="classical mechanics", limit=10
+            )
+            wrong_field = repository.search_investigations(
+                "newton", field="thermodynamics", limit=10
+            )
 
         self.assertEqual(second["parent_run_id"], first["id"])
         self.assertIn("reused snapshot", second["dataset"]["source"])
@@ -321,6 +328,10 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(second["dataset"]["rows"], first["dataset"]["rows"])
         self.assertEqual(next(row for row in history if row["run_id"] == second["id"])
                          ["parent_run_id"], first["id"])
+        self.assertEqual(
+            {row["run_id"] for row in searchable}, {first["id"], second["id"]}
+        )
+        self.assertEqual(wrong_field, [])
 
     def test_continuation_rejects_a_modified_original_file(self):
         rng = np.random.default_rng(2160)

@@ -131,6 +131,7 @@ phy-discover knowledge kepler
 phy-discover research start \
   --question "Does orbital period follow the two-body Kepler scaling?" \
   --field astrophysics --source nasa-exoplanets --out-dir research/
+phy-discover research search newton --field "classical mechanics"
 phy-discover research history
 phy-discover research show RUN_ID
 phy-discover research export RUN_ID --format json --out investigation.json

@@ -20,8 +20,8 @@
   candidates are not separated. Proposals are unperformed and do not account for measurement
   uncertainty, instrument limits, cost, or safety.
 - Added linked continuation from verified input snapshots or unchanged local source files.
-- Preserved the existing CLI and added offline knowledge search plus research start, history, show,
-  export, and continue commands.
+- Preserved the existing CLI and added offline knowledge search plus research start, searchable
+  history, show, export, and continue commands.
 
 ### Verified
 

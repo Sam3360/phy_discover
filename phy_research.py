@@ -491,6 +491,30 @@ class ResearchRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def search_investigations(self, query="", field=None, limit=20):
+        query = query.strip().casefold()
+        clauses, args = [], []
+        if field and field.casefold() not in ("all", "general"):
+            clauses.append("lower(i.field)=?")
+            args.append(field.casefold())
+        if query:
+            clauses.append(
+                "(instr(lower(i.question),?)>0 OR instr(lower(i.field),?)>0 OR "
+                "instr(lower(i.status),?)>0 OR EXISTS ("
+                "SELECT 1 FROM hypotheses h WHERE h.run_id=i.run_id AND "
+                "(instr(lower(h.relation),?)>0 OR instr(lower(h.classification),?)>0)))"
+            )
+            args.extend([query] * 5)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        sql = (
+            "SELECT DISTINCT i.run_id,i.created_at,i.question,i.field,i.status,i.parent_run_id "
+            "FROM investigations i" + where + " ORDER BY i.created_at DESC LIMIT ?"
+        )
+        args.append(max(1, min(int(limit), 100)))
+        with self.connect() as db:
+            rows = db.execute(sql, args).fetchall()
+        return [dict(row) for row in rows]
+
     def get_investigation(self, run_id):
         with self.connect() as db:
             row = db.execute("SELECT report_json FROM investigations WHERE run_id=?",
@@ -1580,6 +1604,11 @@ def main(argv=None):
     history = actions.add_parser("history")
     history.add_argument("--db", default="phy_research.sqlite3")
     history.add_argument("--limit", type=int, default=20)
+    search = actions.add_parser("search", help="search saved questions, equations, and classifications")
+    search.add_argument("query", nargs="?", default="")
+    search.add_argument("--field")
+    search.add_argument("--db", default="phy_research.sqlite3")
+    search.add_argument("--limit", type=int, default=20)
     show = actions.add_parser("show")
     show.add_argument("run_id")
     show.add_argument("--db", default="phy_research.sqlite3")
@@ -1663,6 +1692,14 @@ def main(argv=None):
         for row in repo.history(args.limit):
             parent = f" (continued from {row['parent_run_id']})" if row["parent_run_id"] else ""
             print(f"{row['run_id']} [{row['status']}] {row['field']}: {row['question']}{parent}")
+        return 0
+    if args.action == "search":
+        rows = repo.search_investigations(args.query, args.field, args.limit)
+        for row in rows:
+            parent = f" (continued from {row['parent_run_id']})" if row["parent_run_id"] else ""
+            print(f"{row['run_id']} [{row['status']}] {row['field']}: {row['question']}{parent}")
+        if not rows:
+            print("No saved investigations matched.")
         return 0
 
     report = repo.get_investigation(args.run_id)
