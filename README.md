@@ -134,6 +134,7 @@ phy-discover research start \
 phy-discover research history
 phy-discover research show RUN_ID
 phy-discover research export RUN_ID --format json --out investigation.json
+phy-discover research continue RUN_ID --source nasa-exoplanets
 ```
 
 The optional NASA Exoplanet Archive integration retrieves catalogued period, semi-major-axis,
@@ -148,6 +149,9 @@ Each investigation records its configuration, dataset digest and provenance, sou
 candidate classifications, train/validation/final-holdout metrics, limitations, and proposed
 follow-up settings in `phy_research.sqlite3` and exports Markdown and JSON. `research history`
 and `research export` work offline. Proposed settings are explicitly not measurements.
+`research continue RUN_ID` resumes from a saved bounded input snapshot when available; local
+file inputs are reused only if their recorded byte digest still matches. Otherwise, supply a new
+dataset or source explicitly. Continued runs are linked to their parent in research history.
 When no data can be obtained, the result is **inconclusive** and names the missing evidence;
 it does not report a research gap or fabricate findings.
 

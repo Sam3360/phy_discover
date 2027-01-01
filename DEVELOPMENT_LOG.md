@@ -11,7 +11,8 @@
   provenance, hashes, candidate classifications, validation metrics, event history, and reports.
 - Added cautious research-gap output: no dataset means no gap assessment; a candidate is not a
   literature novelty claim.
-- Added conservative proposed follow-up settings, investigation history, and Markdown/JSON export.
+- Added conservative proposed follow-up settings, investigation history, hash-verified input reuse,
+  linked cross-session continuation, and Markdown/JSON export.
 - Preserved existing flags and added `knowledge` and `research` CLI commands.
 
 ### Verified behavior in this milestone
@@ -22,7 +23,7 @@
 - NASA catalog asymmetric uncertainty columns are retained in provenance but are not used in fitting.
 - A simulated Newton-law fixture and a mocked-source Kepler fixture exercise unit matching,
   held-out validation, persistence, classifications, and clearly unperformed experiment proposals.
-- The test suite contains 17 passing regressions on Python 3.12.3 with NumPy 2.6.0.
+- The test suite contains 18 passing regressions on Python 3.12.3 with NumPy 2.6.0.
 - Simulated fixtures in tests verify implementation behavior only. They are not experimental
   evidence and are not presented as findings.
 
@@ -40,6 +41,6 @@
   scientific models.
 - Per-observation uncertainty propagation/weighted fitting, source-dataset uncertainty handling,
   and instrument-aware experiment design remain incomplete.
-- Persistent investigations are stored locally, but autonomous resume/scheduling and a complete
-  multi-session task queue are not implemented.
+- Investigations can be continued manually by a linked run; there is no background scheduler or
+  autonomous multi-session task queue.
 - PDF output and broad multi-field real-data benchmarks remain future work.

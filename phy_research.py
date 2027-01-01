@@ -342,6 +342,7 @@ class ResearchRepository:
                     status TEXT NOT NULL,
                     dataset_source TEXT,
                     dataset_sha256 TEXT,
+                    parent_run_id TEXT REFERENCES investigations(run_id),
                     report_json TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS hypotheses (
@@ -361,6 +362,12 @@ class ResearchRepository:
                     PRIMARY KEY (run_id, ordinal)
                 );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(investigations)")}
+            if "parent_run_id" not in columns:
+                db.execute(
+                    "ALTER TABLE investigations ADD COLUMN parent_run_id "
+                    "TEXT REFERENCES investigations(run_id)"
+                )
 
     def seed_builtin_knowledge(self):
         with self.connect() as db:
@@ -453,11 +460,13 @@ class ResearchRepository:
         with self.connect() as db:
             db.execute(
                 """INSERT OR REPLACE INTO investigations
-                   (run_id,created_at,question,field,status,dataset_source,dataset_sha256,report_json)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                   (run_id,created_at,question,field,status,dataset_source,dataset_sha256,
+                    parent_run_id,report_json)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (run_id, report["created_at"], report["question"], report["field"],
                  report["status"], report.get("dataset", {}).get("source"),
                  report.get("dataset", {}).get("sha256"),
+                 report.get("parent_run_id"),
                  json.dumps(report, sort_keys=True, allow_nan=False)),
             )
             db.execute("DELETE FROM hypotheses WHERE run_id=?", (run_id,))
@@ -477,7 +486,7 @@ class ResearchRepository:
     def history(self, limit=20):
         with self.connect() as db:
             rows = db.execute(
-                "SELECT run_id,created_at,question,field,status FROM investigations "
+                "SELECT run_id,created_at,question,field,status,parent_run_id FROM investigations "
                 "ORDER BY created_at DESC LIMIT ?", (int(limit),),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -587,6 +596,17 @@ class NasaExoplanetArchive:
         }
 
 
+def _file_set_digest(paths):
+    digest = hashlib.sha256()
+    for item in paths:
+        path = Path(item).expanduser()
+        digest.update(path.name.encode("utf-8") + b"\0")
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _dataset_digest(result, original_input=None):
     if isinstance(original_input, (str, os.PathLike)):
         paths = [original_input]
@@ -597,14 +617,7 @@ def _dataset_digest(result, original_input=None):
     else:
         paths = []
     if paths:
-        digest = hashlib.sha256()
-        for item in paths:
-            path = Path(item).expanduser()
-            digest.update(path.name.encode("utf-8") + b"\0")
-            with path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        return digest.hexdigest(), "raw local file bytes (file names and contents)"
+        return _file_set_digest(paths), "raw local file bytes (file names and contents)"
     mappings = None
     if isinstance(original_input, dict):
         mappings = [original_input]
@@ -763,7 +776,8 @@ def _experiment_plan(entries, bundle, threshold):
 
 def run_investigation(question, field="general", dataset=None, units=None, source=None,
                       database="phy_research.sqlite3", memory=None, seed=42,
-                      accept_err=0.02, arxiv_query=None, progress=None):
+                      accept_err=0.02, arxiv_query=None, progress=None,
+                      parent_run_id=None, inherited_provenance=None):
     """Execute a bounded evidence → discovery → validation → report workflow."""
     if not 0 < accept_err < 1:
         raise ValueError("accept_err must be between 0 and 1")
@@ -774,6 +788,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     repo = ResearchRepository(database)
     run_id = str(uuid.uuid4())
     events = []
+    if parent_run_id:
+        events.append({"stage": "continuation", "status": "started",
+                       "detail": f"Continuing investigation {parent_run_id}."})
     references = repo.search(query="", field=field, limit=100)
     events.append({"stage": "knowledge", "status": "complete",
                    "detail": f"Loaded {len(references)} sourced local equation records."})
@@ -795,6 +812,10 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             notify("evidence", notes[-1])
     elif source:
         raise ValueError(f"Unsupported evidence source: {source}")
+    if dataset is not None and source_info is None and inherited_provenance:
+        source_info = dict(inherited_provenance)
+        source_info["source"] = f"reused snapshot from {source_info.get('source', 'prior dataset')}"
+        source_info["reused_from_investigation"] = parent_run_id
 
     literature = None
     if arxiv_query:
@@ -812,7 +833,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
 
     if dataset is None:
         report = {
-            "schema_version": 1, "id": run_id, "created_at": _utc_now(),
+            "schema_version": 1, "id": run_id, "parent_run_id": parent_run_id,
+            "created_at": _utc_now(),
             "question": question, "field": field, "status": "inconclusive",
             "background": references, "gap": {
                 "status": "not_assessed",
@@ -968,7 +990,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     status = "analysis_complete" if hypotheses else "inconclusive"
     snapshot_units = units or (source_info.get("columns", {}) if source_info else {})
     report = {
-        "schema_version": 1, "id": run_id, "created_at": _utc_now(),
+        "schema_version": 1, "id": run_id, "parent_run_id": parent_run_id,
+        "created_at": _utc_now(),
         "question": question, "field": field, "status": status,
         "background": references, "gap": gap, "hypotheses": hypotheses,
         "validation": {
@@ -1013,6 +1036,53 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     repo.save_investigation(report)
     notify("complete", f"saved investigation {run_id} ({report['status']})")
     return report
+
+
+def continue_investigation(run_id, dataset=None, units=None, source=None,
+                           database="phy_research.sqlite3", memory=None, seed=None,
+                           accept_err=None, arxiv_query=None, progress=None):
+    """Continue an unresolved run with new evidence or its verified saved input."""
+    repo = ResearchRepository(database)
+    previous = repo.get_investigation(run_id)
+    if previous is None:
+        raise ValueError(f"Investigation not found: {run_id}")
+    inherited = None
+    if dataset is not None and source:
+        raise ValueError("Choose either a new local dataset or an external source, not both")
+    if dataset is None and source is None:
+        old_data = previous.get("dataset", {})
+        snapshot = old_data.get("snapshot")
+        if snapshot:
+            dataset = snapshot["columns"]
+            units = units or snapshot.get("units") or old_data.get("units")
+            inherited = old_data.get("provenance")
+        else:
+            paths = old_data.get("provenance", {}).get("files", [])
+            if not paths:
+                raise ValueError(
+                    "This run has no saved input snapshot. Supply --dataset or --source to continue."
+                )
+            if not all(Path(path).is_file() for path in paths):
+                raise ValueError("A prior input file is missing; supply the dataset explicitly.")
+            if _file_set_digest(paths) != old_data.get("sha256"):
+                raise ValueError("A prior input file changed since the saved run; supply the intended dataset explicitly.")
+            dataset = paths
+            units = units or old_data.get("units")
+            inherited = old_data.get("provenance")
+    elif units is None:
+        units = previous.get("dataset", {}).get("units")
+
+    configuration = previous.get("reproducibility", {})
+    validation = previous.get("validation", {})
+    return run_investigation(
+        previous["question"], field=previous.get("field", "general"),
+        dataset=dataset, units=units, source=source, database=database,
+        memory=memory, seed=seed if seed is not None else configuration.get("seed", 42),
+        accept_err=(accept_err if accept_err is not None else
+                    validation.get("acceptance_error_threshold", 0.02)),
+        arxiv_query=arxiv_query, progress=progress,
+        parent_run_id=run_id, inherited_provenance=inherited,
+    )
 
 
 def render_markdown(report):
@@ -1121,6 +1191,17 @@ def main(argv=None):
     export.add_argument("--db", default="phy_research.sqlite3")
     export.add_argument("--format", choices=["md", "json"], default="md")
     export.add_argument("--out")
+    continuation = actions.add_parser("continue", help="continue a stored investigation with verified or new evidence")
+    continuation.add_argument("run_id")
+    continuation.add_argument("--dataset", nargs="+")
+    continuation.add_argument("--units")
+    continuation.add_argument("--source", choices=["nasa-exoplanets"])
+    continuation.add_argument("--arxiv-query")
+    continuation.add_argument("--db", default="phy_research.sqlite3")
+    continuation.add_argument("--memory")
+    continuation.add_argument("--out-dir", default=".")
+    continuation.add_argument("--seed", type=int)
+    continuation.add_argument("--accept-error", type=float)
     args = parser.parse_args(argv)
     repo = ResearchRepository(args.db)
 
@@ -1159,9 +1240,32 @@ def main(argv=None):
         print(f"\nSaved {md_path} and {json_path}; investigation id {report['id']}")
         return 0 if report["status"] != "inconclusive" else 2
 
+    if args.action == "continue":
+        units = json.loads(Path(args.units).read_text(encoding="utf-8")) if args.units else None
+        try:
+            report = continue_investigation(
+                args.run_id, dataset=args.dataset, units=units, source=args.source,
+                database=args.db, memory=args.memory, seed=args.seed,
+                accept_err=args.accept_error, arxiv_query=args.arxiv_query,
+                progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        md_path = out_dir / f"phy_research_{report['id']}.md"
+        json_path = out_dir / f"phy_research_{report['id']}.json"
+        md_path.write_text(render_markdown(report), encoding="utf-8")
+        json_path.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False),
+                             encoding="utf-8")
+        print(render_markdown(report))
+        print(f"\nSaved {md_path} and {json_path}; continuation id {report['id']}")
+        return 0 if report["status"] != "inconclusive" else 2
+
     if args.action == "history":
         for row in repo.history(args.limit):
-            print(f"{row['run_id']} [{row['status']}] {row['field']}: {row['question']}")
+            parent = f" (continued from {row['parent_run_id']})" if row["parent_run_id"] else ""
+            print(f"{row['run_id']} [{row['status']}] {row['field']}: {row['question']}{parent}")
         return 0
 
     report = repo.get_investigation(args.run_id)

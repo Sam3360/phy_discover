@@ -9,6 +9,7 @@ from phy_research import (
     ArxivSearch,
     NasaExoplanetArchive,
     ResearchRepository,
+    continue_investigation,
     run_investigation,
 )
 
@@ -120,6 +121,29 @@ class KnowledgeBaseTests(unittest.TestCase):
 
 
 class IntegratedResearchTests(unittest.TestCase):
+    def test_investigation_continues_from_its_saved_snapshot(self):
+        rng = np.random.default_rng(216)
+        mass = np.exp(rng.uniform(np.log(0.1), np.log(12), 60))
+        acceleration = np.exp(rng.uniform(np.log(0.5), np.log(20), 60))
+        data = {"F": mass * acceleration, "m": mass, "a": acceleration}
+        units = {"F": "N", "m": "kg", "a": "m/s^2"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            first = run_investigation(
+                "Test Newtonian force scaling.", field="classical mechanics",
+                dataset=data, units=units, database=db, seed=7,
+            )
+            second = continue_investigation(first["id"], database=db)
+            history = ResearchRepository(db).history(5)
+
+        self.assertEqual(second["parent_run_id"], first["id"])
+        self.assertIn("reused snapshot", second["dataset"]["source"])
+        self.assertEqual(second["dataset"]["sha256"], first["dataset"]["sha256"])
+        self.assertEqual(second["dataset"]["units"], units)
+        self.assertEqual(next(row for row in history if row["run_id"] == second["id"])
+                         ["parent_run_id"], first["id"])
+
     def test_simulated_regression_fixture_runs_pipeline_and_persists_validation(self):
         # This controlled fixture tests software behavior only; it is not evidence
         # of a physical result and is never exported as an empirical dataset.
