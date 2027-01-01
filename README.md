@@ -1,7 +1,9 @@
-# phy_discover 
+# phy_discover
 
 Finds simple, accurate, non-redundant mathematical relationships hidden in measurements,
-or runs an agent that designs its own experiments to find them. One file, NumPy only.
+or runs an agent that designs its own experiments to find them. The discovery engine remains
+modular; the numerical runtime dependency is NumPy, while knowledge and research storage use
+Python's standard library.
 
 `phy_discover` is an experimental data-analysis tool, not an established-physics knowledge
 base or an autonomous scientific authority. A result labelled `NOVEL` has not matched
@@ -117,6 +119,44 @@ re-learned). The file is written atomically; a corrupt file is moved aside and t
 Use `--domain NAME` (or `domain=`) to keep projects that reuse variable names apart, and
 `--memory-forget TEXT` / `--memory-reset` to edit or clear it. Memory is matched by variable
 **name**, so keep names consistent between runs.
+
+## Sourced knowledge and reproducible investigations
+
+The research workflow adds a local SQLite catalog of a small set of established equations,
+their variables and units, assumptions, conditions, and source URLs. It works offline:
+
+```bash
+phy-discover knowledge --field "classical mechanics"
+phy-discover knowledge kepler
+phy-discover research start \
+  --question "Does orbital period follow the two-body Kepler scaling?" \
+  --field astrophysics --source nasa-exoplanets --out-dir research/
+phy-discover research history
+phy-discover research show RUN_ID
+phy-discover research export RUN_ID --format json --out investigation.json
+```
+
+The optional NASA Exoplanet Archive integration retrieves catalogued period, semi-major-axis,
+and stellar-mass columns through its public TAP endpoint. `--arxiv-query QUERY` optionally
+retrieves arXiv metadata; it does not read or interpret paper claims. Network failures are
+recorded and do not become evidence. For local data, pass `--dataset data.csv` and, when known,
+`--units units.json` (a JSON map from column name to unit, e.g.
+`{"F":"N","m":"kg","a":"m/s^2"}`). Catalog matching is enabled only for documented variable
+names and matching declared units; otherwise the catalog is context, not a match oracle.
+
+Each investigation records its configuration, dataset digest and provenance, sourced background,
+candidate classifications, train/validation/final-holdout metrics, limitations, and proposed
+follow-up settings in `phy_research.sqlite3` and exports Markdown and JSON. `research history`
+and `research export` work offline. Proposed settings are explicitly not measurements.
+When no data can be obtained, the result is **inconclusive** and names the missing evidence;
+it does not report a research gap or fabricate findings.
+
+The bundled catalog is intentionally small, and a match against it is not a literature search.
+External references are pointers for researchers to review, not automatically verified claims.
+The NASA integration uses catalog parameters rather than raw measurements, does not propagate
+their reported uncertainties, and uses a documented negligible-companion-mass approximation.
+The research pipeline cannot establish causality or a new law of physics. See
+[`DEVELOPMENT_LOG.md`](DEVELOPMENT_LOG.md) for implemented scope and remaining limitations.
 
 ## What it can find
 

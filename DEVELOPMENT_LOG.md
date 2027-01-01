@@ -1,0 +1,45 @@
+# Development log
+
+## Integrated research workflow milestone
+
+### Implemented
+
+- Added a local SQLite knowledge catalog with structured equations, variables, units, assumptions,
+  applicability conditions, and source metadata for a small group of introductory physics laws.
+- Added offline knowledge search and optional NASA Exoplanet Archive TAP and arXiv metadata clients.
+- Connected the existing discovery/holdout engine to a bounded research workflow that stores
+  provenance, hashes, candidate classifications, validation metrics, event history, and reports.
+- Added cautious research-gap output: no dataset means no gap assessment; a candidate is not a
+  literature novelty claim.
+- Added conservative proposed follow-up settings, investigation history, and Markdown/JSON export.
+- Preserved existing flags and added `knowledge` and `research` CLI commands.
+
+### Verified behavior in this milestone
+
+- Offline catalog and investigation paths are testable without network access.
+- Optional network retrieval is source-attributed; failures are reported rather than converted to
+  scientific results.
+- NASA catalog asymmetric uncertainty columns are retained in provenance but are not used in fitting.
+- A simulated Newton-law fixture and a mocked-source Kepler fixture exercise unit matching,
+  held-out validation, persistence, classifications, and clearly unperformed experiment proposals.
+- The test suite contains 17 passing regressions on Python 3.12.3 with NumPy 2.6.0.
+- Simulated fixtures in tests verify implementation behavior only. They are not experimental
+  evidence and are not presented as findings.
+
+### Remaining work and limitations
+
+- The environment has no DNS/network access, so no real NASA catalog rows or paper metadata could
+  be retrieved for the final scientific end-to-end demonstration. The integration must be exercised
+  in a network-enabled environment before any result is represented as an actual-data investigation.
+- A direct NASA-backed investigation attempt ended **inconclusive** because the endpoint could not
+  be resolved in this environment; its report correctly contains no dataset or hypotheses.
+- The catalog is small and its references are not automatically fetched or validated; it is not a
+  comprehensive, searchable literature database.
+- The existing discovery engine remains the hypothesis engine. It does not yet discover arbitrary
+  differential equations, implement general SINDy/symbolic regression, or search a broad space of
+  scientific models.
+- Per-observation uncertainty propagation/weighted fitting, source-dataset uncertainty handling,
+  and instrument-aware experiment design remain incomplete.
+- Persistent investigations are stored locally, but autonomous resume/scheduling and a complete
+  multi-session task queue are not implemented.
+- PDF output and broad multi-field real-data benchmarks remain future work.
