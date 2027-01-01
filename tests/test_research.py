@@ -1,15 +1,19 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
+import phy_discover as engine
 from phy_research import (
     ArxivSearch,
     NasaExoplanetArchive,
     ResearchRepository,
+    _experiment_plan,
     continue_investigation,
+    render_markdown,
     run_investigation,
 )
 
@@ -121,6 +125,53 @@ class KnowledgeBaseTests(unittest.TestCase):
 
 
 class IntegratedResearchTests(unittest.TestCase):
+    def test_experiment_design_ranks_settings_that_separate_competing_models(self):
+        x = np.linspace(1, 10, 100)
+        linear = engine.Relation(
+            engine.Feature.mono({"y": 1}),
+            [(2, engine.Feature.mono({"x": 1}))],
+        )
+        curved = engine.Relation(
+            engine.Feature.mono({"y": 1}),
+            [(2, engine.Feature.mono({"x": 1})),
+             (0.1, engine.Feature.mono({"x": 2}))],
+        )
+        entries = [
+            SimpleNamespace(rel=relation, stats={"test": 0.001}, dim="consistent",
+                            cls="NOVEL", source="controlled test")
+            for relation in (linear, curved)
+        ]
+        bundle = SimpleNamespace(
+            full=SimpleNamespace(cols={"x": x, "fixed_control": np.ones_like(x)})
+        )
+
+        plan = _experiment_plan(entries, bundle, threshold=0.02)
+
+        self.assertEqual(plan["controls_to_set"], ["x"])
+        self.assertEqual(
+            plan["discrimination_status"], "candidate_models_separated_at_screened_settings"
+        )
+        spreads = [setting["relative_prediction_spread"] for setting in plan["settings"]]
+        self.assertEqual(spreads, sorted(spreads, reverse=True))
+        self.assertGreater(spreads[0], 0.05)
+        self.assertFalse(any(setting["measurement_performed"] for setting in plan["settings"]))
+        self.assertIn("10th–90th percentiles", plan["screening_range"])
+
+    def test_experiment_design_does_not_claim_discrimination_without_competitors(self):
+        x = np.linspace(1, 10, 30)
+        relation = engine.Relation(
+            engine.Feature.mono({"y": 1}),
+            [(2, engine.Feature.mono({"x": 1}))],
+        )
+        entry = SimpleNamespace(rel=relation, stats={"test": 0.001}, dim="consistent",
+                                cls="NOVEL", source="controlled test")
+        bundle = SimpleNamespace(full=SimpleNamespace(cols={"x": x}))
+
+        plan = _experiment_plan([entry], bundle, threshold=0.02)
+
+        self.assertEqual(plan["discrimination_status"], "no_competing_hypotheses")
+        self.assertTrue(all(s["relative_prediction_spread"] is None for s in plan["settings"]))
+
     def test_thermodynamic_and_electromagnetic_regression_fixtures(self):
         rng = np.random.default_rng(77)
         n = 90
@@ -262,7 +313,15 @@ class IntegratedResearchTests(unittest.TestCase):
             for match in hypothesis["known_law_matches"]
         ))
         self.assertEqual(stored["dataset"]["sha256"], report["dataset"]["sha256"])
-        self.assertIn(report["experiment_plan"]["status"], ("proposed", "not_generated"))
+        self.assertEqual(report["experiment_plan"]["status"], "proposed")
+        self.assertTrue(report["experiment_plan"]["settings"])
+        self.assertFalse(any(
+            setting["measurement_performed"]
+            for setting in report["experiment_plan"]["settings"]
+        ))
+        markdown = render_markdown(report)
+        self.assertIn("Candidate separation: `no_competing_hypotheses`", markdown)
+        self.assertIn("- Set `", markdown)
 
     def test_mocked_source_run_labels_proposals_not_as_measurements(self):
         rng = np.random.default_rng(44)

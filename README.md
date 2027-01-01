@@ -160,6 +160,12 @@ dataset or source explicitly. Continued runs are linked to their parent in resea
 When no data can be obtained, the result is **inconclusive** and names the missing evidence;
 it does not report a research gap or fabricate findings.
 
+The follow-up designer proposes settings only within the observed 10th–90th percentile range,
+then ranks them by relative spread between competing models' point predictions. It reports when
+screened models do not separate by at least 5%; the score is not a statistical power calculation and
+does not account for measurement uncertainty, instrument limits, cost, or safety. Review settings
+before performing an experiment, and treat every proposal as unperformed until measured.
+
 The bundled catalog is intentionally small, and a match against it is not a literature search.
 External references are pointers for researchers to review, not automatically verified claims.
 The gap screen tests sourced catalog models directly on the same held-out observations. A failed

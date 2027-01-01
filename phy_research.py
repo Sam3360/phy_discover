@@ -805,32 +805,88 @@ def _experiment_plan(entries, bundle, threshold):
     if not controls:
         return {"status": "not_generated", "reason": "No controllable inputs are identified.",
                 "performed": False}
-    settings = []
+    ranges = {}
     for variable in controls:
         vals = np.asarray(bundle.full.cols[variable], float)
         vals = vals[np.isfinite(vals)]
         if not len(vals):
             continue
+        scale = max(1.0, float(np.max(np.abs(vals))))
+        if float(np.max(vals) - np.min(vals)) > 1e-12 * scale:
+            ranges[variable] = vals
+    controls = sorted(ranges)
+    if not controls:
+        return {
+            "status": "not_generated",
+            "reason": "No finite, varying control inputs are available in the observed data.",
+            "performed": False,
+        }
+    settings = []
+    for variable in controls:
+        vals = ranges[variable]
         if np.all(vals > 0):
             points = np.exp(np.linspace(np.log(np.quantile(vals, .1)),
                                         np.log(np.quantile(vals, .9)), 3))
         else:
             points = np.linspace(np.quantile(vals, .1), np.quantile(vals, .9), 3)
-        for value in points:
+        for value in np.unique(points):
             point = {}
             for other in controls:
-                arr = np.asarray(bundle.full.cols[other], float)
+                arr = ranges[other]
                 point[other] = np.full(1, float(np.median(arr)))
             point[variable] = np.full(1, float(value))
             predictions = {}
             for model in models:
                 try:
                     pred = float(np.asarray(model.rel.rhs_value(point)).reshape(-1)[0])
-                except (KeyError, ValueError, FloatingPointError):
+                except (KeyError, ValueError, FloatingPointError, OverflowError):
                     pred = None
                 predictions[model.rel.text()] = pred if pred is not None and math.isfinite(pred) else None
+            finite_predictions = np.asarray(
+                [value for value in predictions.values() if value is not None], dtype=float
+            )
+            relative_spread = None
+            if len(finite_predictions) >= 2:
+                scale = float(np.median(np.abs(finite_predictions)))
+                if scale > 1e-12:
+                    relative_spread = float(
+                        (np.max(finite_predictions) - np.min(finite_predictions)) / scale
+                    )
             settings.append({"set": {k: float(v[0]) for k, v in point.items()},
-                             "predictions": predictions, "measurement_performed": False})
+                             "predictions": predictions,
+                             "relative_prediction_spread": relative_spread,
+                             "measurement_performed": False})
+    has_competitors = len(models) > 1
+    spread_threshold = 0.05
+    if has_competitors:
+        settings.sort(
+            key=lambda item: (
+                item["relative_prediction_spread"] is not None,
+                item["relative_prediction_spread"] or 0.0,
+            ),
+            reverse=True,
+        )
+        best_spread = next(
+            (s["relative_prediction_spread"] for s in settings
+             if s["relative_prediction_spread"] is not None),
+            None,
+        )
+        discrimination_status = (
+            "candidate_models_separated_at_screened_settings"
+            if best_spread is not None and best_spread >= spread_threshold
+            else "no_material_disagreement_at_screened_settings"
+        )
+        design_objective = (
+            "Rank observed-range settings by relative spread among point predictions; "
+            "this screening score does not account for measurement uncertainty or cost."
+        )
+    else:
+        best_spread = None
+        discrimination_status = "no_competing_hypotheses"
+        design_objective = (
+            "Collect replicated measurements across the observed range; "
+            "no competing candidate was available."
+        )
     return {
         "status": "proposed",
         "target_to_measure": target,
@@ -840,11 +896,17 @@ def _experiment_plan(entries, bundle, threshold):
             "Replicate measurements at each proposed setting and record instrument uncertainty.",
             "Randomize measurement order and hold unlisted conditions fixed.",
             "These are proposals, not observations; no measurements were fabricated.",
+            "Review instrument precision, safety, and experimental constraints before use.",
         ],
-        "design_objective": (
-            "Compare candidate predictions at the same settings."
-            if len(models) > 1 else "Collect replication across the observed range; no competing candidate was available."
-        ),
+        "design_objective": design_objective,
+        "discrimination_status": discrimination_status,
+        "best_relative_prediction_spread": best_spread,
+        "relative_spread_threshold": spread_threshold,
+        "screening_range": "10th–90th percentiles of observed control values; no extrapolation",
+        "limitations": [
+            "Prediction spread is a heuristic based on fitted point predictions, not a power calculation.",
+            "Measurement uncertainty, instrument limits, safety, cost, and unmeasured confounders are not modeled.",
+        ],
         "performed": False,
     }
 
@@ -1391,9 +1453,21 @@ def render_markdown(report):
     lines += ["", "## Proposed next experiment", "",
               f"- Status: {report['experiment_plan']['status']}",
               f"- Target: {report['experiment_plan'].get('target_to_measure', 'not specified')}",
-              f"- Design: {report['experiment_plan'].get('reason', report['experiment_plan'].get('discriminating_result', 'not available'))}",
+              f"- Design: {report['experiment_plan'].get('design_objective', report['experiment_plan'].get('reason', 'not available'))}",
               "- Proposed settings are not measurements and have not been performed.", "",
-              "## Limitations", ""]
+              ]
+    plan = report["experiment_plan"]
+    if plan.get("discrimination_status"):
+        lines.append(f"- Candidate separation: `{plan['discrimination_status']}`.")
+    for setting in plan.get("settings", []):
+        spread = setting.get("relative_prediction_spread")
+        spread_text = f"{spread:.3g}" if isinstance(spread, (int, float)) else "not available"
+        lines.append(
+            f"- Set `{json.dumps(setting['set'], sort_keys=True)}`; predictions "
+            f"`{json.dumps(setting['predictions'], sort_keys=True)}`; relative spread "
+            f"`{spread_text}`."
+        )
+    lines += ["", "## Limitations", ""]
     lines += [f"- {limitation}" for limitation in report.get("limitations", [])]
     lines += ["", "## Reproducibility", "",
               "```json", json.dumps(report.get("reproducibility", {}), indent=2), "```", ""]

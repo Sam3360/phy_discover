@@ -1,52 +1,49 @@
 # Development log
 
-## Integrated research workflow milestone
+## Current research-platform milestone
 
 ### Implemented
 
-- Added a local SQLite knowledge catalog with structured equations, variables, units, assumptions,
-  applicability conditions, and source metadata for a small group of introductory physics laws.
-- Added offline knowledge search and optional NASA Exoplanet Archive TAP and arXiv metadata clients.
-- Connected the existing discovery/holdout engine to a bounded research workflow that stores
-  provenance, hashes, candidate classifications, validation metrics, event history, and reports.
-- Added direct held-out checks of sourced equations and cautious research-gap output: no dataset
-  means no gap assessment, known-law residuals prompt a testable question, and a candidate is not a
-  literature novelty claim.
-- Added conservative proposed follow-up settings, investigation history, hash-verified input reuse,
-  linked cross-session continuation, and Markdown/JSON export.
-- Preserved existing flags and added `knowledge` and `research` CLI commands.
+- Added an offline SQLite catalog of selected physics equations with source links, field,
+  variables, units, assumptions, conditions, and versioned claim records.
+- Added optional NASA Exoplanet Archive TAP retrieval and arXiv metadata retrieval. External
+  results retain provenance; paper metadata is not treated as a reviewed scientific claim.
+- Connected the existing formula-discovery engine to a reproducible investigation workflow with
+  saved datasets/snapshots, source digests, held-out validation, persistent history, and Markdown
+  and JSON exports.
+- Added direct held-out checks of compatible catalog equations, cautious model-mismatch questions,
+  local known-equation matching, and explicit limits on claims of novelty.
+- Added proposed follow-up settings that stay within observed central input ranges, rank competing
+  point predictions by relative spread using a disclosed 5% screening threshold, and disclose when
+  candidates are not separated. Proposals are unperformed and do not account for measurement
+  uncertainty, instrument limits, cost, or safety.
+- Added linked continuation from verified input snapshots or unchanged local source files.
+- Preserved the existing CLI and added offline knowledge search plus research start, history, show,
+  export, and continue commands.
 
-### Verified behavior in this milestone
+### Verified
 
-- Offline catalog and investigation paths are testable without network access.
-- Optional network retrieval is source-attributed; failures are reported rather than converted to
-  scientific results.
-- NASA catalog asymmetric uncertainty columns are retained and used for a first-order residual
-  diagnostic, but are not used in fitting or candidate acceptance.
-- A Kepler match from that catalog is classified as a known-law consistency result, never as an
-  independent rediscovery, because semi-major-axis catalog values may be computed from the same law.
-- A simulated Newton-law fixture and a mocked-source Kepler fixture exercise unit matching,
-  held-out validation, persistence, classifications, and clearly unperformed experiment proposals.
-- The test suite contains 21 passing regressions on Python 3.12.3 with NumPy 2.6.0.
-- Multi-field simulated regression fixtures also recover Ohm's law and the ideal-gas law with
-  source-linked classifications and held-out error checks; these are software tests, not evidence.
-- Simulated fixtures in tests verify implementation behavior only. They are not experimental
-  evidence and are not presented as findings.
+- The full test suite passes: 23 tests on Python 3.12.3 with NumPy 2.6.0.
+- Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
+  mismatch reporting, research persistence, and competing-model setting ranking. These are
+  implementation tests, not experimental evidence.
+- The NASA client and Kepler path are tested using mocked data only. Catalog-parameter agreement
+  is explicitly not called independent validation because semi-major-axis entries may be derived
+  from the tested relationship.
+- A live NASA retrieval attempt could not resolve the external endpoint in this environment. No
+  actual NASA data or paper metadata were retrieved, and no empirical discovery is claimed.
 
-### Remaining work and limitations
+### Remaining limitations
 
-- The environment has no DNS/network access, so no real NASA catalog rows or paper metadata could
-  be retrieved for the final scientific end-to-end demonstration. The integration must be exercised
-  in a network-enabled environment before any result is represented as an actual-data investigation.
-- A direct NASA-backed investigation attempt ended **inconclusive** because the endpoint could not
-  be resolved in this environment; its report correctly contains no dataset or hypotheses.
-- The catalog is small and its references are not automatically fetched or validated; it is not a
-  comprehensive, searchable literature database.
-- The existing discovery engine remains the hypothesis engine. It does not yet discover arbitrary
-  differential equations, implement general SINDy/symbolic regression, or search a broad space of
-  scientific models.
-- General per-observation uncertainty propagation/weighted fitting and instrument-aware experiment
-  design remain incomplete. The NASA-specific first-order diagnostic does not affect acceptance.
-- Investigations can be continued manually by a linked run; there is no background scheduler or
-  autonomous multi-session task queue.
-- PDF output and broad multi-field real-data benchmarks remain future work.
+- The bundled equation catalog is small, manually curated, and not a literature-complete or
+  automatically source-verified knowledge graph. arXiv integration retrieves metadata only.
+- The discovery engine does not yet implement general uncertainty-weighted fitting, arbitrary
+  differential-equation discovery, general SINDy, or broad Bayesian model selection.
+- Model-comparison and experiment-setting scores are heuristics, not calibrated probabilities,
+  power calculations, or evidence that a research gap exists.
+- Experiment proposals are not instrument-aware, and no physical experiment has been run.
+- Autonomous investigations can be started and continued manually; there is no background
+  scheduler or durable unattended research queue.
+- Reports do not yet include generated plots or PDF output. Broad real-data benchmarks and the
+  requested end-to-end demonstration with traceable, independent experimental evidence remain
+  outstanding pending access to suitable data and network retrieval.
