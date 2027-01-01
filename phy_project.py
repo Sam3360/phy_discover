@@ -15,7 +15,13 @@ from typing import Iterable
 
 import numpy as np
 
-from phy_datasets import DatasetQuery, DatasetRegistry, default_registry, validate_payload
+from phy_datasets import (
+    DatasetQuery,
+    DatasetRegistry,
+    DatasetSourceError,
+    default_registry,
+    validate_payload,
+)
 from phy_evidence import (
     assess_independence,
     evidence_identity,
@@ -32,7 +38,7 @@ from phy_research import (
 from phy_literature import search_literature
 
 
-TASK_TYPES = ("research", "computational", "simulation", "experimental")
+TASK_TYPES = ("research", "computational", "validation", "simulation", "experimental")
 TASK_STATUSES = ("queued", "running", "completed", "failed", "blocked", "inconclusive")
 PROJECT_STATUSES = ("queued", "running", "paused", "completed", "inconclusive", "failed")
 
@@ -284,6 +290,11 @@ DEFAULT_ASSERTIONS = {
     "computational": [
         assertion("analysis_complete", "A computational analysis completed without an interrupted run."),
         assertion("heldout_validation_recorded", "Validation results, including held-out or inconclusive status, were recorded."),
+    ],
+    "validation": [
+        assertion("predictions_frozen", "Development hypotheses were evaluated unchanged."),
+        assertion("dataset_search_recorded", "A distinct validation-dataset search or explicit skip was recorded."),
+        assertion("falsification_recorded", "Fixed-prediction outcomes or an explicit evidence limitation were recorded."),
     ],
     "simulation": [
         assertion("parameters_recorded", "Simulation parameters and assumptions were recorded."),
@@ -977,6 +988,21 @@ def _check_assertions(task_type: str, result: dict) -> tuple[str, dict, str | No
         status = "completed" if all(assertions.values()) else "inconclusive"
         reason = None if status == "completed" else "Computational evidence is missing or validation remained inconclusive."
 
+    elif task_type == "validation":
+        if result.get("predictions_frozen"):
+            assertions["predictions_frozen"] = True
+        if result.get("dataset_search") is not None:
+            assertions["dataset_search_recorded"] = True
+        if result.get("validation_run_id") or result.get("no_validation_reason"):
+            assertions["falsification_recorded"] = True
+        status = "completed" if all(assertions.values()) and result.get(
+            "validation_run_id"
+        ) else "inconclusive"
+        reason = None if status == "completed" else result.get(
+            "no_validation_reason",
+            "No held-out validation dataset was available.",
+        )
+
     elif task_type == "simulation":
         if result.get("parameters"):
             assertions["parameters_recorded"] = True
@@ -1232,6 +1258,248 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
         ),
         "hypothesis_observation_fingerprints": hypothesis_fingerprints,
         "gap": report.get("gap", {}),
+    }
+
+
+def _execute_validation_task(project: ResearchProject,
+                             development_result: dict, discover: bool,
+                             providers, dataset_cache_dir, seed: int,
+                             deadline: float) -> dict:
+    """Search for distinct validation evidence and evaluate frozen predictions."""
+    hypotheses = development_result.get("hypotheses") or []
+    if not hypotheses:
+        return {
+            "predictions_frozen": False,
+            "dataset_search": {"status": "not_run", "reason": "No hypotheses were generated."},
+            "no_validation_reason": "There are no serialized hypotheses to test unchanged.",
+            "retryable": False,
+        }
+    if not discover:
+        return {
+            "predictions_frozen": True,
+            "dataset_search": {"status": "disabled", "errors": []},
+            "no_validation_reason": "Dataset discovery is disabled; no independent evidence was supplied.",
+            "retryable": False,
+        }
+
+    if time.monotonic() >= deadline:
+        raise RuntimeBudgetExhaustedProject("project runtime budget exhausted")
+
+    registry = default_registry(dataset_cache_dir)
+    query_variables = {
+        name: item["unit"]
+        for name, item in project.analysis.get("physical_quantities", {}).items()
+        if item.get("unit") not in (None, "", "unknown")
+    }
+    query = DatasetQuery(
+        question=project.question,
+        field=project.field,
+        keywords=list(project.concepts),
+        variables=query_variables,
+        max_results=10,
+    )
+    search = registry.search(
+        query,
+        providers=providers,
+        limit=10,
+        require_variables=False,
+    )
+
+    development_provider = development_result.get("provider", {}).get(
+        "selected_candidate", {}
+    ).get("candidate", {})
+    development_key = (
+        f"{development_provider.get('provider_id')}:{development_provider.get('dataset_id')}"
+        if development_provider.get("dataset_id") else None
+    )
+    development_url = development_provider.get("url")
+    development_dataset = development_result.get("dataset") or {}
+    development_digest = development_dataset.get("sha256")
+    used = {
+        "dataset_key": development_key,
+        "url": development_url,
+        "sha256": development_digest,
+    }
+    rejected = []
+    for item in search.get("candidates", []):
+        candidate = item.get("candidate") or {}
+        if item.get("assessment", {}).get("decision") != "accepted":
+            continue
+        key = f"{candidate.get('provider_id')}:{candidate.get('dataset_id')}"
+        if (development_key and key == development_key) or (
+            development_url and candidate.get("url") == development_url
+        ):
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": "Candidate is the development dataset and cannot serve as new validation evidence.",
+            })
+            continue
+        if time.monotonic() >= deadline:
+            raise RuntimeBudgetExhaustedProject("project runtime budget exhausted")
+        try:
+            payload = registry.fetch(candidate, cache_dir=dataset_cache_dir)
+            validation = validate_payload(payload)
+        except (
+            DatasetSourceError,
+            OSError,
+            urllib.error.URLError,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": f"Fetch or parse failed: {type(exc).__name__}: {exc}",
+            })
+            continue
+        if not validation.get("ok"):
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": "Structural validation failed.",
+                "validation": validation,
+            })
+            continue
+        available_variables = set(payload.dataset)
+        testable_hypotheses = [
+            hypothesis for hypothesis in hypotheses
+            if hypothesis.get("relation_model")
+            and set(hypothesis.get("variables", ())) <= available_variables
+        ]
+        if not testable_hypotheses:
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": "Dataset lacks the variables needed by every frozen hypothesis.",
+            })
+            continue
+        if development_digest and payload.content_sha256 == development_digest:
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": "Downloaded content hash matches the development dataset.",
+            })
+            continue
+        candidate_fingerprints = observation_fingerprints(payload.dataset)
+        development_fingerprints = development_result.get("observation_fingerprints")
+        if (
+            isinstance(candidate_fingerprints, dict)
+            and candidate_fingerprints.get("complete")
+            and isinstance(development_fingerprints, dict)
+            and development_fingerprints.get("complete")
+            and candidate_fingerprints.get("schema")
+            and candidate_fingerprints.get("schema")
+            == development_fingerprints.get("schema")
+        ):
+            shared_rows = (
+                set(candidate_fingerprints.get("fingerprints", ()))
+                & set(development_fingerprints.get("fingerprints", ()))
+            )
+            if shared_rows:
+                rejected.append({
+                    "dataset_id": candidate.get("dataset_id"),
+                    "reason": (
+                        "Canonical observation fingerprints overlap the development "
+                        "observations; this dataset was not used for validation."
+                    ),
+                    "overlapping_observations": len(shared_rows),
+                })
+                continue
+
+        provenance = {
+            "data_kind": payload.data_kind,
+            "source": payload.url,
+            "url": payload.url,
+            "source_label": candidate.get("provider_id"),
+            "provider": candidate.get("provider_id"),
+            "provider_id": candidate.get("provider_id"),
+            "dataset_id": candidate.get("dataset_id"),
+            "retrieved_at": payload.retrieved_at,
+            "license": payload.license,
+            "attribution": payload.attribution,
+            "sha256": payload.content_sha256,
+            "limitations": list(payload.limitations),
+        }
+        try:
+            validated = validate_project_hypotheses(
+                project.project_id,
+                payload.dataset,
+                units=payload.units,
+                provenance=provenance,
+                database=_active_database,
+                seed=seed,
+            )
+        except (ValueError, TypeError) as exc:
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": f"Fixed-prediction evaluation unavailable: {exc}",
+            })
+            continue
+        validation_runs = validated.results.get("validation_runs", [])
+        if not validation_runs:
+            rejected.append({
+                "dataset_id": candidate.get("dataset_id"),
+                "reason": "Fixed-prediction validation did not persist a validation run.",
+            })
+            continue
+        validation_run = validation_runs[-1]
+        records = [
+            item for item in validated.evidence
+            if item.get("validation_run_id") == validation_run["validation_run_id"]
+        ]
+        return {
+            "predictions_frozen": True,
+            "dataset_search": {
+                "status": "selected",
+                "query": search.get("query"),
+                "errors": search.get("errors", []),
+                "rejected": rejected,
+                "selected_candidate": item,
+                "used_development_source": used,
+            },
+            "validation_run_id": validation_run["validation_run_id"],
+            "dataset": {
+                "provider_id": candidate.get("provider_id"),
+                "dataset_id": candidate.get("dataset_id"),
+                "url": payload.url,
+                "sha256": payload.content_sha256,
+                "retrieved_at": payload.retrieved_at,
+                "data_kind": payload.data_kind,
+                "license": payload.license,
+                "attribution": payload.attribution,
+            },
+            "validation_results": validation_run["validation_results"],
+            "outcomes": {
+                outcome: sum(
+                    1 for result in validation_run["validation_results"]
+                    if result.get("outcome") == outcome
+                )
+                for outcome in ("supporting", "contradicting", "unavailable")
+            },
+            "evidence_ids": [record.get("evidence_id") for record in records],
+            "independence_summary": {
+                status: sum(
+                    1 for record in records
+                    if record.get("independence_assessment", {}).get("status") == status
+                )
+                for status in ("independent", "not_independent", "unknown")
+            },
+            "retryable": False,
+        }
+
+    errors = search.get("errors", [])
+    reason = (
+        "No distinct, structurally valid dataset with the required variables was found."
+    )
+    if errors:
+        reason += " Provider failures are recorded in the dataset search outcome."
+    return {
+        "predictions_frozen": True,
+        "dataset_search": {
+            "status": "no_suitable_candidate",
+            "query": search.get("query"),
+            "errors": errors,
+            "rejected": rejected,
+            "used_development_source": used,
+        },
+        "no_validation_reason": reason,
+        "retryable": bool(errors),
     }
 
 
@@ -1846,6 +2114,19 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
         raise ValueError(f"Research project contains a dependency cycle: {project_id}")
 
     for task in project.tasks:
+        if (
+            task.task_type == "validation"
+            and task.status == "inconclusive"
+            and task.result.get("retryable")
+        ):
+            repository.update_task(
+                task.task_id,
+                "queued",
+                result=task.result,
+                satisfied=task.satisfied_assertions,
+                failure_reason="Retrying validation after a transient provider failure.",
+            )
+            continue
         if task.status == "running":
             repository.update_task(
                 task.task_id, "queued",
@@ -1877,6 +2158,10 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
 
     executed = 0
     prior_results = {}
+    for existing_task in project.tasks:
+        if (existing_task.task_type == "computational"
+                and existing_task.status == "completed"):
+            prior_results.update(existing_task.result)
     sources = list(project.sources)
     evidence = list(project.evidence)
 
@@ -1942,6 +2227,30 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                         "reference": task_result["aether_execution"],
                         "limitations": task_result["limitations"],
                     })
+            elif task.task_type == "validation":
+                task_result = _execute_validation_task(
+                    project,
+                    prior_results,
+                    discover,
+                    providers,
+                    dataset_cache_dir,
+                    seed,
+                    deadline,
+                )
+                if task_result.get("validation_run_id"):
+                    validated_project = repository.get_project(project_id)
+                    validation_run_id = task_result["validation_run_id"]
+                    validation_records = [
+                        item for item in validated_project.evidence
+                        if item.get("validation_run_id") == validation_run_id
+                    ]
+                    existing_ids = {
+                        item.get("evidence_id") for item in evidence
+                    }
+                    evidence.extend(
+                        item for item in validation_records
+                        if item.get("evidence_id") not in existing_ids
+                    )
             elif task.task_type == "simulation":
                 task_result = _execute_simulation_task(project, task)
                 evidence.append({
@@ -1989,6 +2298,21 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                 task.task_id, status, result=task_result,
                 satisfied=satisfied, failure_reason=reason,
             )
+            if (
+                task.task_type == "computational"
+                and status == "completed"
+                and task_result.get("hypotheses")
+            ):
+                repository.add_task(
+                    project_id,
+                    "validation",
+                    "Falsify frozen hypotheses on distinct evidence",
+                    "Search for a new suitable source, exclude the development dataset, "
+                    "evaluate saved predictions without refitting, and preserve contradictions.",
+                    dependencies=[task.task_id],
+                    required_assertions=DEFAULT_ASSERTIONS["validation"],
+                    priority=45,
+                )
         executed += 1
 
         if executed == cycles_before:
@@ -2017,19 +2341,21 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
     synthesis = synthesize_evidence(hypotheses, evidence)
     synthesis["next_useful_investigation"] = _next_useful_investigation(project)
     synthesis["execution_summary"] = conclusion
+    results = dict(project.results)
+    results.update({
+        "executed_tasks": executed,
+        "stopping_condition": (
+            "runtime limit reached" if time.monotonic() >= deadline
+            else "maximum cycles reached" if executed >= int(max_cycles)
+            else "no eligible tasks remain"
+        ),
+    })
     repository.update_project(
         project_id,
         status=status,
         sources=sources,
         evidence=evidence,
-        results={
-            "executed_tasks": executed,
-            "stopping_condition": (
-                "runtime limit reached" if time.monotonic() >= deadline
-                else "maximum cycles reached" if executed >= int(max_cycles)
-                else "no eligible tasks remain"
-            ),
-        },
+        results=results,
         conclusion=synthesis,
     )
     return repository.get_project(project_id)
@@ -2241,6 +2567,47 @@ def render_project_markdown(project: ResearchProject) -> str:
             lines.append("- No candidate equation was established.")
     else:
         lines.append("- No computational result was recorded.")
+
+    lines += ["", "## Automatic falsification and held-out validation"]
+    validation_tasks = [
+        task for task in project.tasks if task.task_type == "validation"
+    ]
+    if not validation_tasks:
+        lines.append("- No validation task was scheduled; no serialized development hypotheses were available.")
+    for task in validation_tasks:
+        result = task.result
+        lines.append(f"- Task status: **{task.status}**")
+        if result.get("dataset"):
+            dataset = result["dataset"]
+            lines.append(
+                f"  - Dataset: {dataset.get('provider_id')} / "
+                f"{dataset.get('dataset_id')} ({dataset.get('data_kind')}); "
+                f"SHA-256 `{dataset.get('sha256')}`"
+            )
+            lines.append(
+                "  - Fixed-prediction outcomes: "
+                + ", ".join(
+                    f"{name}={count}"
+                    for name, count in result.get("outcomes", {}).items()
+                )
+            )
+            lines.append(
+                "  - Independence assessments: "
+                + ", ".join(
+                    f"{name}={count}"
+                    for name, count in result.get("independence_summary", {}).items()
+                )
+            )
+        elif result.get("no_validation_reason"):
+            lines.append(f"  - Validation limitation: {result['no_validation_reason']}")
+        search = result.get("dataset_search", {})
+        for rejection in search.get("rejected", []):
+            lines.append(
+                f"  - Candidate rejected: {rejection.get('dataset_id', 'unknown')}: "
+                f"{rejection.get('reason', 'unspecified reason')}"
+            )
+        if task.failure_reason:
+            lines.append(f"  - Failure/reason: {task.failure_reason}")
 
     lines += ["", "## Simulations"]
     simulation = [task for task in project.tasks if task.task_type == "simulation"]
