@@ -126,6 +126,29 @@ class KnowledgeBaseTests(unittest.TestCase):
 
 
 class IntegratedResearchTests(unittest.TestCase):
+    def test_noise_only_investigation_does_not_claim_a_research_gap(self):
+        rng = np.random.default_rng(5150)
+        n = 120
+        data = {
+            "x": np.exp(rng.uniform(-2, 2, n)),
+            "z": np.exp(rng.uniform(-2, 2, n)),
+            "Y": np.exp(rng.uniform(-2, 2, n)),
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_investigation(
+                "Check whether independent measurements show a relation.",
+                field="general", dataset=data,
+                database=Path(directory) / "research.sqlite3", seed=4,
+            )
+
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(report["gap"]["status"], "inconclusive")
+        self.assertFalse(any(
+            hypothesis["classification"] in ("supported_candidate", "promising_hypothesis")
+            for hypothesis in report["hypotheses"]
+        ))
+
     def test_known_model_residual_screen_flags_unadjusted_training_leads(self):
         x = np.linspace(0.5, 2.0, 40)
         resistance = np.linspace(2.0, 4.0, 40)
@@ -317,6 +340,12 @@ class IntegratedResearchTests(unittest.TestCase):
             searchable = repository.search_investigations(
                 "newton", field="classical mechanics", limit=10
             )
+            equation_search = repository.search_investigations(
+                "=", field="classical mechanics", limit=10
+            )
+            classification_search = repository.search_investigations(
+                "rediscovered_relationship", field="classical mechanics", limit=10
+            )
             wrong_field = repository.search_investigations(
                 "newton", field="thermodynamics", limit=10
             )
@@ -331,6 +360,8 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(
             {row["run_id"] for row in searchable}, {first["id"], second["id"]}
         )
+        self.assertIn(first["id"], {row["run_id"] for row in equation_search})
+        self.assertIn(first["id"], {row["run_id"] for row in classification_search})
         self.assertEqual(wrong_field, [])
 
     def test_continuation_rejects_a_modified_original_file(self):

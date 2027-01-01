@@ -25,10 +25,11 @@
 
 ### Verified
 
-- The full test suite passes: 25 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 26 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
-  mismatch reporting, exploratory residual-association leads, research persistence, and
-  competing-model setting ranking. These are implementation tests, not experimental evidence.
+  mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
+  research persistence, and competing-model setting ranking. These are implementation tests, not
+  experimental evidence.
 - The NASA client and Kepler path are tested using mocked data only. Catalog-parameter agreement
   is explicitly not called independent validation because semi-major-axis entries may be derived
   from the tested relationship.
