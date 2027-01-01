@@ -130,7 +130,10 @@ phy-discover knowledge --field "classical mechanics"
 phy-discover knowledge kepler
 phy-discover research start \
   --question "Does orbital period follow the two-body Kepler scaling?" \
-  --field astrophysics --source nasa-exoplanets --out-dir research/
+  --field astrophysics --source nasa-exoplanets --outputs P --out-dir research/
+phy-discover research start \
+  --question "Analyze a sourced local dataset" --field mechanics \
+  --dataset data.csv --units units.json --provenance provenance.json
 phy-discover research search newton --field "classical mechanics"
 phy-discover research history
 phy-discover research show RUN_ID
@@ -141,10 +144,21 @@ phy-discover research continue RUN_ID --source nasa-exoplanets
 The optional NASA Exoplanet Archive integration retrieves catalogued period, semi-major-axis,
 and stellar-mass columns through its public TAP endpoint. `--arxiv-query QUERY` optionally
 retrieves arXiv metadata; it does not read or interpret paper claims. Network failures are
-recorded and do not become evidence. For local data, pass `--dataset data.csv` and, when known,
+recorded; if a prior successful NASA run has a saved input snapshot, that cached dataset can be
+used as an explicitly labelled fallback. Its original retrieval time and source run are preserved,
+and reports state that no live refresh occurred. Without a usable cache, the result stays
+inconclusive. For local data, pass `--dataset data.csv` and, when known,
 `--units units.json` (a JSON map from column name to unit, e.g.
 `{"F":"N","m":"kg","a":"m/s^2"}`). Catalog matching is enabled only for documented variable
 names and matching declared units; otherwise the catalog is context, not a match oracle.
+For local datasets, `--outputs V` limits discovery to a measured response variable; choices are
+stored in the run configuration and reused when continuing the investigation. The NASA source
+currently models period `P` only.
+An optional `--provenance provenance.json` records a source citation, URL, and an
+`independent_validation` boolean. If the tested output was calculated from the tested inputs, set
+it to `false` and include an `independence_reason`; matching an equation is then reported as a
+consistency check rather than independent validation. This metadata is retained by continuation,
+and experiment design is blocked when the tested data are explicitly marked non-independent.
 The exoplanet catalog is only a consistency check: semi-major-axis values may themselves be
 derived from period and stellar mass using Kepler's law, so this source cannot independently
 validate a Kepler relationship. Available asymmetric catalog uncertainties are retained and used
@@ -158,6 +172,11 @@ and `research export` work offline. Proposed settings are explicitly not measure
 `research continue RUN_ID` resumes from a saved bounded input snapshot when available; local
 file inputs are reused only if their recorded byte digest still matches. Otherwise, supply a new
 dataset or source explicitly. Continued runs are linked to their parent in research history.
+Unless `--memory` is supplied, the formula engine keeps a field-specific memory JSON file beside
+the research database and reuses it on continuation; `--memory` overrides that path. Runs marked
+non-independent do not write candidate laws into this memory, preventing derived-data fits from
+polluting later investigations. Use `--no-memory` to disable persistence for a run and its
+continuations. An in-memory SQLite database does not create an automatic memory file.
 When no data can be obtained, the result is **inconclusive** and names the missing evidence;
 it does not report a research gap or fabricate findings.
 
@@ -184,6 +203,25 @@ first-order uncertainty diagnostic (not uncertainty-weighted fitting or acceptan
 documented negligible-companion-mass approximation.
 The research pipeline cannot establish causality or a new law of physics. See
 [`DEVELOPMENT_LOG.md`](DEVELOPMENT_LOG.md) for implemented scope and remaining limitations.
+
+### Reproducible particle-physics example
+
+The checkout includes a source-specific example for the pinned [MAPD2021 dimuon data mirror](https://github.com/Mmiglio/MAPD2021/tree/df42c4f61b89e358e3033f355a96ca5c02f4838e/datasets/lecture2/dimuon).
+The linked [course notebook](https://github.com/Mmiglio/MAPD2021/blob/df42c4f61b89e358e3033f355a96ca5c02f4838e/notebooks/Lecture2.ipynb)
+identifies it as a subset of CMS 2010 CERN Open Data and documents the event selection.
+After downloading one or more `data_*.json` files from that pinned revision, run:
+
+```bash
+python -m examples.cern_dimuon_investigation data_0.json data_1.json
+```
+
+The example preserves raw-file hashes and selection/provenance metadata, then runs the research
+workflow on four-momentum components and the calculated invariant mass squared. Because the mass
+is derived from those same components, the result is deliberately classified as a consistency
+check, not independent validation or a new discovery. The mirror does not identify a specific CERN
+record; this example is not a substitute for a full detector/systematics analysis. It writes an SVG
+invariant-mass histogram beside the Markdown and JSON reports; the plotted peak is descriptive and
+is not a background-subtracted significance result.
 
 ## What it can find
 

@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -204,6 +205,40 @@ _DEFAULT_LAWS = (
                      "rhs": [{"coefficient": 8.9875517873681764e16, "powers": {"m": 1}}]},
     },
     {
+        "id": "four-momentum-invariant-mass",
+        "field": "particle physics",
+        "title": "Invariant mass from the total four-momentum",
+        "equation": "M^2 = E^2 - p_x^2 - p_y^2 - p_z^2",
+        "variables": {
+            "M2": {"meaning": "invariant mass squared", "unit": "GeV^2"},
+            "E2": {"meaning": "squared total energy", "unit": "GeV^2"},
+            "px2": {"meaning": "squared total x-momentum", "unit": "GeV^2"},
+            "py2": {"meaning": "squared total y-momentum", "unit": "GeV^2"},
+            "pz2": {"meaning": "squared total z-momentum", "unit": "GeV^2"},
+        },
+        "assumptions": [
+            "special relativity", "metric signature (+,-,-,-)",
+            "all four-momentum components use the same energy unit",
+        ],
+        "conditions": "For a timelike total four-momentum; M2 is the square of the invariant mass.",
+        "source_title": "University of Padua MAPD2021 Lecture 2, Dimuon invariant mass",
+        "source_url": (
+            "https://github.com/Mmiglio/MAPD2021/blob/"
+            "df42c4f61b89e358e3033f355a96ca5c02f4838e/notebooks/Lecture2.ipynb"
+        ),
+        "source_organization": "University of Padua",
+        "source_type": "course notebook",
+        "relation": {
+            "lhs": {"M2": 1},
+            "rhs": [
+                {"coefficient": 1, "powers": {"E2": 1}},
+                {"coefficient": -1, "powers": {"px2": 1}},
+                {"coefficient": -1, "powers": {"py2": 1}},
+                {"coefficient": -1, "powers": {"pz2": 1}},
+            ],
+        },
+    },
+    {
         "id": "radioactive-decay",
         "field": "nuclear physics",
         "title": "Exponential radioactive decay",
@@ -386,8 +421,10 @@ class ResearchRepository:
                        ON CONFLICT(source_id) DO UPDATE SET
                          title=excluded.title,url=excluded.url,organization=excluded.organization,
                          source_type=excluded.source_type,metadata_json=excluded.metadata_json""",
-                    (src_id, item["source_title"], item["source_url"], "OpenStax",
-                     "textbook", json.dumps({"access": "curated reference; not fetched at runtime"})),
+                    (src_id, item["source_title"], item["source_url"],
+                     item.get("source_organization", "OpenStax"),
+                     item.get("source_type", "textbook"),
+                     json.dumps({"access": "curated reference; not fetched at runtime"})),
                 )
                 db.execute(
                     """INSERT INTO claims
@@ -521,6 +558,28 @@ class ResearchRepository:
                              (run_id,)).fetchone()
         return json.loads(row["report_json"]) if row else None
 
+    def latest_cached_dataset(self, source_type):
+        source_markers = {
+            "nasa_exoplanet_archive": "NASA Exoplanet Archive",
+        }
+        source_marker = source_markers.get(source_type)
+        if source_marker is None:
+            return None
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT report_json FROM investigations WHERE dataset_source LIKE ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 100",
+                (f"%{source_marker}%",),
+            ).fetchall()
+        for row in rows:
+            report = json.loads(row["report_json"])
+            dataset = report.get("dataset", {})
+            provenance = dataset.get("provenance", {})
+            snapshot = dataset.get("snapshot")
+            if provenance.get("source_type") == source_type and snapshot:
+                return report
+        return None
+
 
 class ArxivSearch:
     """Optional arXiv Atom API client; results are references, never extracted claims."""
@@ -631,6 +690,15 @@ def _file_set_digest(paths):
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
     return digest.hexdigest()
+
+
+def _default_memory_path(database, field):
+    database = os.fspath(database)
+    if database == ":memory:":
+        return None
+    path = Path(database).expanduser()
+    slug = re.sub(r"[^a-z0-9]+", "-", str(field).casefold()).strip("-") or "general"
+    return str(path.with_name(f"{path.stem}.{slug}.memory.json").absolute())
 
 
 def _dataset_digest(result, original_input=None):
@@ -978,10 +1046,38 @@ def _experiment_plan(entries, bundle, threshold):
 def run_investigation(question, field="general", dataset=None, units=None, source=None,
                       database="phy_research.sqlite3", memory=None, seed=42,
                       accept_err=0.02, arxiv_query=None, progress=None,
-                      parent_run_id=None, inherited_provenance=None):
+                      parent_run_id=None, inherited_provenance=None, outputs=None,
+                      dataset_provenance=None):
     """Execute a bounded evidence → discovery → validation → report workflow."""
     if not 0 < accept_err < 1:
         raise ValueError("accept_err must be between 0 and 1")
+    if outputs is not None:
+        if (isinstance(outputs, str) or not isinstance(outputs, (list, tuple))
+                or not outputs or any(not isinstance(output, str) or not output for output in outputs)):
+            raise ValueError("outputs must be a non-empty list of variable names")
+        if len(set(outputs)) != len(outputs):
+            raise ValueError("outputs must not contain duplicate variable names")
+        outputs = list(outputs)
+    if source == "nasa-exoplanets" and outputs is not None and outputs != ["P"]:
+        raise ValueError("The NASA exoplanet source currently supports output variable P only")
+    if dataset_provenance is not None and not isinstance(dataset_provenance, dict):
+        raise ValueError("dataset_provenance must be a JSON object")
+    dataset_provenance = dict(dataset_provenance or {})
+    if ("independent_validation" in dataset_provenance
+            and not isinstance(dataset_provenance["independent_validation"], bool)):
+        raise ValueError("dataset_provenance.independent_validation must be boolean")
+    if ("independence_reason" in dataset_provenance
+            and not isinstance(dataset_provenance["independence_reason"], str)):
+        raise ValueError("dataset_provenance.independence_reason must be a string")
+    memory_disabled = memory is False
+    if memory_disabled:
+        memory = None
+    elif memory is None:
+        memory = _default_memory_path(database, field)
+    memory_path = (
+        memory.path if isinstance(memory, engine.Memory)
+        else os.fspath(memory) if memory is not None else None
+    )
     def notify(stage, detail):
         if progress is not None:
             progress(stage, detail)
@@ -1010,13 +1106,44 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             notes.append(f"NASA Exoplanet Archive retrieval unavailable: {exc}")
             events.append({"stage": "evidence_retrieval", "status": "unavailable",
                            "detail": notes[-1]})
-            notify("evidence", notes[-1])
+            cached = repo.latest_cached_dataset("nasa_exoplanet_archive")
+            if cached:
+                cached_dataset = _restore_snapshot(cached.get("dataset", {}).get("snapshot", {}))
+                if cached_dataset:
+                    dataset = cached_dataset
+                    source_info = dict(cached["dataset"].get("provenance", {}))
+                    original_source = source_info.get(
+                        "original_source", source_info.get("source", "NASA archive")
+                    )
+                    source_info["original_source"] = original_source
+                    source_info["source"] = f"cached snapshot: {original_source}"
+                    source_info["cache_fallback"] = True
+                    source_info["cache_used_at"] = _utc_now()
+                    source_info.setdefault("cached_from_investigation", cached["id"])
+                    source_info["cache_reused_from_investigation"] = cached["id"]
+                    fallback_note = (
+                        f"Using cached NASA data originally retrieved in investigation "
+                        f"{source_info['cached_from_investigation']} via saved snapshot "
+                        f"{cached['id']} "
+                        f"(retrieved {source_info.get('retrieved_at', 'at an unknown time')}); "
+                        "the archive was not refreshed."
+                    )
+                    notes.append(fallback_note)
+                    events[-1]["status"] = "cached_fallback"
+                    events[-1]["detail"] = f"{notes[0]} {fallback_note}"
+                    notify("evidence", events[-1]["detail"])
+                else:
+                    notify("evidence", notes[-1])
+            else:
+                notify("evidence", notes[-1])
     elif source:
         raise ValueError(f"Unsupported evidence source: {source}")
     if dataset is not None and source_info is None and inherited_provenance:
         source_info = dict(inherited_provenance)
         source_info["source"] = f"reused snapshot from {source_info.get('source', 'prior dataset')}"
         source_info["reused_from_investigation"] = parent_run_id
+    if source_info is not None and dataset_provenance:
+        source_info["external_provenance"] = _json_safe(dataset_provenance)
 
     literature = None
     if arxiv_query:
@@ -1059,7 +1186,19 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "literature_metadata": literature, "notes": notes, "events": events,
             "reproducibility": {"seed": seed, "accept_err": accept_err,
                                 "input_configuration": {"question": question, "field": field,
-                                                        "units": units}},
+                                                        "units": units, "outputs": outputs,
+                                                        "dataset_provenance": dataset_provenance,
+                                                        "memory_path": memory_path,
+                                                        "memory_enabled": not memory_disabled}},
+            "research_memory": {
+                "path": memory_path,
+                "updated": False,
+                "reason": (
+                    "Persistent discovery memory was disabled for this run."
+                    if memory_disabled else
+                    "No empirical dataset was available."
+                ),
+            },
             "limitations": ["No data were analyzed; no research gap or physical finding is asserted."],
         }
         report = _json_safe(report)
@@ -1070,6 +1209,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     known = []
     known_claims = []
     nasa_data = bool(source_info and source_info.get("source_type") == "nasa_exoplanet_archive")
+    non_independent_data = nasa_data or dataset_provenance.get("independent_validation") is False
     kepler_claim = next((r for r in references if r["id"] == "kepler-third-law"), None)
     if nasa_data and kepler_claim:
         # The archive's period, semi-major axis, and stellar mass are reported in
@@ -1103,7 +1243,10 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     if len(dims) < 2:
         dims = None
     base_dims = engine.BASE_UNITS if dims else None
-    outputs = ["P"] if nasa_data else None
+    if nasa_data:
+        engine_outputs = ["P"]
+    else:
+        engine_outputs = outputs
     engine_data = dataset
     if isinstance(dataset, os.PathLike):
         engine_data = os.fspath(dataset)
@@ -1112,9 +1255,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                        for item in dataset]
     notify("analysis", "running candidate search with an untouched final holdout")
     result = engine.discover(
-        engine_data, outputs=outputs, dims=dims, base_dims=base_dims, known=known,
+        engine_data, outputs=engine_outputs, dims=dims, base_dims=base_dims, known=known,
         seed=seed, verbose=False, priors=False, memory=memory, name=question[:80],
-        domain=field, commit=True, accept_err=accept_err,
+        domain=field, commit=not non_independent_data, accept_err=accept_err,
     )
     digest, digest_scope = _dataset_digest(result, dataset)
     data_variables = set(result.bundle.variables)
@@ -1132,6 +1275,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             classification = "rejected_final_holdout"
         else:
             classification = "known_relationship_supported_on_dataset"
+        if non_independent_data and classification == "known_relationship_supported_on_dataset":
+            classification = "known_relationship_consistency_only"
         catalog_models.append({
             "id": claim["id"], "title": claim["title"], "equation": claim["equation"],
             "relation": relation.text(), "target": relation.lhs_var(),
@@ -1142,7 +1287,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "worst_validation_experiment_error": float(stats["max_exp"]),
             "dimensions": dimensions,
             "validation_strategy": result.bundle.validation_strategy,
-            "independent_dataset_validation": not nasa_data,
+            "independent_dataset_validation": dataset_provenance.get(
+                "independent_validation", False if nasa_data else None
+            ),
             "residual_association_leads": _residual_association_screen(relation, result.bundle),
             "residual_association_screen_settings": {
                 "method": "Spearman rank association, unadjusted, training split only",
@@ -1156,11 +1303,19 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     hypotheses = [_hypothesis_dict(e, accept_err) for e in result.entries]
     for i, h in enumerate(hypotheses):
         h["validation"]["strategy"] = result.bundle.validation_strategy
-        h["validation"]["data_independence"] = (
-            "not independent: catalog parameters may be derived from the relationship"
-            if nasa_data else
-            "not established beyond the internal holdout split"
-        )
+        if nasa_data:
+            h["validation"]["data_independence"] = (
+                "not independent: catalog parameters may be derived from the relationship"
+            )
+        elif dataset_provenance.get("independent_validation") is False:
+            reason = dataset_provenance.get(
+                "independence_reason", "the supplied data are not independent of the tested relation"
+            )
+            h["validation"]["data_independence"] = f"not independent: {reason}"
+        else:
+            h["validation"]["data_independence"] = (
+                "not established beyond the internal holdout split"
+            )
         if nasa_data:
             if h["classification"] == "rediscovered_relationship":
                 h["classification"] = "known_relationship"
@@ -1172,6 +1327,16 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             }
             h["limitations"].append(
                 "NASA catalog consistency is not independent experimental validation; semi-major-axis values may use Kepler's law."
+            )
+        elif (dataset_provenance.get("independent_validation") is False
+              and h["classification"] == "supported_candidate"):
+            h["classification"] = "promising_hypothesis"
+            h["confidence"] = {
+                "level": "low",
+                "basis": "The supplied provenance marks the tested quantities as non-independent.",
+            }
+            h["limitations"].append(
+                "This candidate is not supported as an empirical relationship because the supplied data are not independent of the tested inputs."
             )
         matched = []
         if h["known_law_match"]:
@@ -1188,6 +1353,15 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             {"id": claim["id"], "title": claim["title"], "source": claim["source"]}
             for claim in matched
         ]
+        if matched and dataset_provenance.get("independent_validation") is False:
+            h["classification"] = "known_relationship"
+            h["confidence"] = {
+                "level": "low",
+                "basis": "The supplied provenance marks the tested quantities as non-independent.",
+            }
+            h["limitations"].append(
+                "This known-equation match is a consistency check because the supplied data are not independent of the tested relationship."
+            )
         h["competing_explanations"] = [
             other.rel.text() for j, other in enumerate(result.entries)
             if j != i and other.rel.lhs_var() == result.entries[i].rel.lhs_var()
@@ -1207,6 +1381,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     else:
         source_info = {"source": "user-provided in-memory dataset", "sha256": digest,
                        "digest_scope": digest_scope}
+    if dataset_provenance:
+        source_info["external_provenance"] = _json_safe(dataset_provenance)
 
     known_matches = [h for h in hypotheses
                      if h["classification"] in ("rediscovered_relationship", "known_relationship")]
@@ -1214,7 +1390,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         {"relation": model["relation"], "classification": model["classification"],
          "known_law_match": True}
         for model in catalog_models
-        if model["classification"] == "known_relationship_supported_on_dataset"
+        if model["classification"] in (
+            "known_relationship_supported_on_dataset", "known_relationship_consistency_only"
+        )
     ]
     candidate = [h for h in hypotheses
                  if h["classification"] in ("supported_candidate", "promising_hypothesis")]
@@ -1248,10 +1426,17 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                     "candidate_held_out_error": candidate_error,
                     "residual_association_leads": baseline["residual_association_leads"],
                 })
-    if nasa_data and known_matches:
+    if non_independent_data and known_matches:
         gap = {
             "status": "known_relation_consistency_only",
-            "summary": "Catalog parameters are consistent with a locally known relationship, but this source may derive semi-major axis from period and stellar mass; independent validation is not established.",
+            "summary": (
+                "Catalog parameters are consistent with a locally known relationship, but this "
+                "source may derive semi-major axis from period and stellar mass; independent "
+                "validation is not established."
+                if nasa_data else
+                "The supplied provenance marks the tested quantities as non-independent of this "
+                "relationship; the match is only a consistency check, not empirical validation."
+            ),
             "known": [r["title"] for r in references],
             "unexplained": [h["relation"] for h in candidate],
             "evidence": [h["relation"] for h in known_matches],
@@ -1264,7 +1449,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                 "Raw orbital observations with independently determined period, semi-major axis, and stellar mass.",
             ],
         }
-    elif model_discrepancies and not nasa_data:
+    elif model_discrepancies and not non_independent_data:
         discrepancy_leads = sorted({
             lead["variable"]
             for item in model_discrepancies
@@ -1294,7 +1479,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                 "Literature review beyond the bundled equation catalog.",
             ],
         }
-    elif known_model_failures and not nasa_data:
+    elif known_model_failures and not non_independent_data:
         gap = {
             "status": "known_model_mismatch_requires_investigation",
             "summary": "A sourced catalog model exceeds the configured held-out error threshold. This may indicate missing conditions, measurement/systematic effects, or model inadequacy; it is not evidence of new physics.",
@@ -1328,10 +1513,10 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         }
     elif candidate:
         gap = {
-            "status": ("catalog_pattern_requires_independent_data" if nasa_data
+            "status": ("catalog_pattern_requires_independent_data" if non_independent_data
                        else "candidate_requires_literature_review"),
-            "summary": ("A candidate relationship remains in catalog data, but its parameters may be derived from the same model."
-                        if nasa_data else
+            "summary": ("A candidate relationship remains in data marked non-independent of the tested relationship."
+                        if non_independent_data else
                         "A fitted relationship remains after local catalog comparison, but no supported discrepancy against a relevant known model was established. This is not evidence of a research gap."),
             "known": [r["title"] for r in references],
             "unexplained": [h["relation"] for h in candidate],
@@ -1375,7 +1560,17 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             },
             "missing_evidence": ["More informative or independent observations may be needed."],
         }
-    plan = _experiment_plan(result.entries, result.bundle, accept_err)
+    if non_independent_data:
+        plan = {
+            "status": "blocked",
+            "reason": (
+                "The supplied evidence is not independent of the tested relationship; "
+                "a follow-up design based on it would be circular."
+            ),
+            "performed": False,
+        }
+    else:
+        plan = _experiment_plan(result.entries, result.bundle, accept_err)
     notify("validation", f"evaluated {len(hypotheses)} candidates; final holdout was not used for selection")
     status = "analysis_complete" if hypotheses else "inconclusive"
     snapshot_units = units or (source_info.get("columns", {}) if source_info else {})
@@ -1417,7 +1612,23 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "seed": seed, "accept_err": accept_err, "engine": "phy_discover",
             "validation_strategy": result.bundle.validation_strategy,
             "input_configuration": {"question": question, "field": field, "source": source,
-                                    "units": units},
+                                    "units": units, "outputs": outputs,
+                                    "dataset_provenance": dataset_provenance,
+                                    "memory_path": memory_path,
+                                    "memory_enabled": not memory_disabled},
+        },
+        "research_memory": {
+            "path": memory_path,
+            "updated": bool(memory_path and not memory_disabled and not non_independent_data),
+            "reason": (
+                "Persistent discovery memory was disabled for this run."
+                if memory_disabled else
+                "Findings from explicitly non-independent evidence are not committed to discovery memory."
+                if non_independent_data else
+                "Validated discoveries and falsifications are persisted by the formula engine."
+                if memory_path else
+                "No persistent memory file was configured."
+            ),
         },
         "limitations": [
             "Catalog claims are curated pointers; source pages and all scientific assumptions should be reviewed before use.",
@@ -1436,7 +1647,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
 
 def continue_investigation(run_id, dataset=None, units=None, source=None,
                            database="phy_research.sqlite3", memory=None, seed=None,
-                           accept_err=None, arxiv_query=None, progress=None):
+                           accept_err=None, arxiv_query=None, progress=None, outputs=None,
+                           dataset_provenance=None):
     """Continue an unresolved run with new evidence or its verified saved input."""
     repo = ResearchRepository(database)
     previous = repo.get_investigation(run_id)
@@ -1445,7 +1657,8 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
     inherited = None
     if dataset is not None and source:
         raise ValueError("Choose either a new local dataset or an external source, not both")
-    if dataset is None and source is None:
+    reuse_previous = dataset is None and source is None
+    if reuse_previous:
         old_data = previous.get("dataset", {})
         snapshot = old_data.get("snapshot")
         if snapshot:
@@ -1470,6 +1683,17 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
 
     configuration = previous.get("reproducibility", {})
     validation = previous.get("validation", {})
+    if memory is None:
+        input_configuration = configuration.get("input_configuration", {})
+        if input_configuration.get("memory_enabled") is False:
+            memory = False
+        else:
+            memory = input_configuration.get("memory_path")
+    if outputs is None:
+        outputs = configuration.get("input_configuration", {}).get("outputs")
+    if (dataset_provenance is None and reuse_previous and inherited
+            and inherited.get("external_provenance")):
+        dataset_provenance = inherited["external_provenance"]
     return run_investigation(
         previous["question"], field=previous.get("field", "general"),
         dataset=dataset, units=units, source=source, database=database,
@@ -1477,6 +1701,8 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
         accept_err=(accept_err if accept_err is not None else
                     validation.get("acceptance_error_threshold", 0.02)),
         arxiv_query=arxiv_query, progress=progress,
+        outputs=outputs,
+        dataset_provenance=dataset_provenance,
         parent_run_id=run_id, inherited_provenance=inherited,
     )
 
@@ -1566,6 +1792,14 @@ def render_markdown(report):
         )
     lines += ["", "## Limitations", ""]
     lines += [f"- {limitation}" for limitation in report.get("limitations", [])]
+    research_memory = report.get("research_memory", {})
+    lines += ["", "## Persistent research memory", ""]
+    lines.append(
+        f"- Storage: `{research_memory.get('path') or 'no persistent file'}`"
+    )
+    lines.append(f"- Updated: `{str(bool(research_memory.get('updated'))).lower()}`")
+    if research_memory.get("reason"):
+        lines.append(f"- {research_memory['reason']}")
     lines += ["", "## Reproducibility", "",
               "```json", json.dumps(report.get("reproducibility", {}), indent=2), "```", ""]
     return "\n".join(lines)
@@ -1597,10 +1831,15 @@ def main(argv=None):
     start.add_argument("--source", choices=["nasa-exoplanets"])
     start.add_argument("--arxiv-query")
     start.add_argument("--db", default="phy_research.sqlite3")
-    start.add_argument("--memory")
+    start_memory = start.add_mutually_exclusive_group()
+    start_memory.add_argument("--memory", help="override the default field-specific memory file")
+    start_memory.add_argument("--no-memory", action="store_true",
+                              help="disable persistent formula-engine memory")
     start.add_argument("--out-dir", default=".")
     start.add_argument("--seed", type=int, default=42)
     start.add_argument("--accept-error", type=float, default=0.02)
+    start.add_argument("--outputs", nargs="+", help="measured response variable(s) to model")
+    start.add_argument("--provenance", help="JSON file describing source citation and dataset independence")
     history = actions.add_parser("history")
     history.add_argument("--db", default="phy_research.sqlite3")
     history.add_argument("--limit", type=int, default=20)
@@ -1624,10 +1863,15 @@ def main(argv=None):
     continuation.add_argument("--source", choices=["nasa-exoplanets"])
     continuation.add_argument("--arxiv-query")
     continuation.add_argument("--db", default="phy_research.sqlite3")
-    continuation.add_argument("--memory")
+    continuation_memory = continuation.add_mutually_exclusive_group()
+    continuation_memory.add_argument("--memory", help="override the saved/default memory file")
+    continuation_memory.add_argument("--no-memory", action="store_true",
+                                     help="disable persistent formula-engine memory")
     continuation.add_argument("--out-dir", default=".")
     continuation.add_argument("--seed", type=int)
     continuation.add_argument("--accept-error", type=float)
+    continuation.add_argument("--outputs", nargs="+", help="response variables; defaults to the prior run setting")
+    continuation.add_argument("--provenance", help="JSON file describing provenance for new evidence")
     args = parser.parse_args(argv)
     repo = ResearchRepository(args.db)
 
@@ -1649,11 +1893,15 @@ def main(argv=None):
     if args.action == "start":
         dataset = args.dataset
         units = json.loads(Path(args.units).read_text(encoding="utf-8")) if args.units else None
+        dataset_provenance = (json.loads(Path(args.provenance).read_text(encoding="utf-8"))
+                              if args.provenance else None)
         report = run_investigation(
             args.question, args.field, dataset=dataset, units=units, source=args.source,
-            database=args.db, memory=args.memory, seed=args.seed,
+            database=args.db, memory=False if args.no_memory else args.memory, seed=args.seed,
             accept_err=args.accept_error, arxiv_query=args.arxiv_query,
             progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
+            outputs=args.outputs,
+            dataset_provenance=dataset_provenance,
         )
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1668,12 +1916,16 @@ def main(argv=None):
 
     if args.action == "continue":
         units = json.loads(Path(args.units).read_text(encoding="utf-8")) if args.units else None
+        dataset_provenance = (json.loads(Path(args.provenance).read_text(encoding="utf-8"))
+                              if args.provenance else None)
         try:
             report = continue_investigation(
                 args.run_id, dataset=args.dataset, units=units, source=args.source,
-                database=args.db, memory=args.memory, seed=args.seed,
+                database=args.db, memory=False if args.no_memory else args.memory, seed=args.seed,
                 accept_err=args.accept_error, arxiv_query=args.arxiv_query,
                 progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
+                outputs=args.outputs,
+                dataset_provenance=dataset_provenance,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))

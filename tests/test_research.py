@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,11 @@ from unittest.mock import patch
 import numpy as np
 
 import phy_discover as engine
+from examples.cern_dimuon_investigation import (
+    mass_histogram,
+    prepare_dataset as prepare_cern_dimuons,
+    render_mass_histogram_svg,
+)
 from phy_research import (
     ArxivSearch,
     NasaExoplanetArchive,
@@ -34,6 +40,38 @@ class _Response:
 
 
 class KnowledgeBaseTests(unittest.TestCase):
+    def test_cern_example_records_raw_provenance_and_marks_derived_mass_dependent(self):
+        events = [
+            {"sample": "data", "nMuon": 2, "Muons": [
+                {"E": 5, "px": 3, "py": 0, "pz": 0, "charge": 1},
+                {"E": 5, "px": -3, "py": 0, "pz": 0, "charge": -1},
+            ]},
+            {"sample": "data", "nMuon": 2, "Muons": [
+                {"E": 5, "px": 3, "py": 0, "pz": 0, "charge": 1},
+                {"E": 5, "px": -3, "py": 0, "pz": 0, "charge": 1},
+            ]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data_0.json"
+            path.write_text(json.dumps(events), encoding="utf-8")
+            columns, provenance = prepare_cern_dimuons([path])
+
+        self.assertEqual(columns["M2"].tolist(), [100.0])
+        self.assertEqual(provenance["selected_opposite_charge_dimuons"], 1)
+        self.assertEqual(len(provenance["raw_files_sha256"]), 64)
+        self.assertFalse(provenance["independent_validation"])
+        self.assertIn("same total four-momentum", provenance["independence_reason"])
+
+    def test_cern_example_histogram_is_descriptive_and_reproducible(self):
+        histogram = mass_histogram({"M2": np.square([90.1, 90.2, 91.1, 120.0])})
+        svg = render_mass_histogram_svg(histogram)
+
+        self.assertEqual(histogram["events_in_range"], 3)
+        self.assertEqual(histogram["peak_bin_center"], 90.25)
+        self.assertEqual(histogram["peak_bin_count"], 2)
+        self.assertIn("Invariant mass (GeV)", svg)
+        self.assertIn("Events / 0.5 GeV", svg)
+
     def test_in_memory_database_is_supported(self):
         repo = ResearchRepository(":memory:")
         self.assertTrue(repo.search("ohm", "electromagnetism"))
@@ -43,6 +81,7 @@ class KnowledgeBaseTests(unittest.TestCase):
             repo = ResearchRepository(Path(directory) / "knowledge.sqlite3")
             claims = repo.search("kepler", "astrophysics")
             material = repo.search("stress", "materials and condensed matter physics")[0]
+            invariant_mass = repo.search("invariant mass", "particle physics")[0]
             with repo.connect() as db:
                 revisions = db.execute(
                     "SELECT count(*) FROM claim_versions WHERE claim_id='kepler-third-law'"
@@ -55,6 +94,9 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertIn("openstax.org", claim["source"]["url"])
         self.assertIn("G", claim["variables"])
         self.assertEqual(material["source"]["title"], "OpenStax University Physics Volume 1")
+        self.assertIn("M^2", invariant_mass["equation"])
+        self.assertEqual(invariant_mass["source"]["organization"], "University of Padua")
+        self.assertEqual(invariant_mass["source"]["type"], "course notebook")
         self.assertEqual(revisions, 1)
 
     def test_investigation_without_data_does_not_invent_a_gap_or_hypothesis(self):
@@ -87,6 +129,68 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertTrue(any(event["stage"] == "evidence_retrieval"
                             and event["status"] == "unavailable"
                             for event in report["events"]))
+
+    def test_nasa_network_failure_uses_and_labels_saved_dataset_cache(self):
+        from urllib.error import URLError
+
+        rng = np.random.default_rng(882)
+        a = np.exp(rng.uniform(np.log(0.1), np.log(8), 45))
+        mass = np.exp(rng.uniform(np.log(0.4), np.log(2), 45))
+        data = {"P": 365.2568983 * np.sqrt(a**3 / mass), "a": a, "M": mass}
+        source_info = {
+            "source": "NASA Exoplanet Archive synthetic cache fixture, not live data",
+            "source_type": "nasa_exoplanet_archive",
+            "url": "memory://cached-fixture",
+            "retrieved_at": "fixture time",
+            "rows": len(a),
+            "columns": {"P": "day", "a": "AU", "M": "solar mass"},
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            with patch.object(NasaExoplanetArchive, "fetch", return_value=(data, source_info)):
+                original = run_investigation(
+                    "Test cached exoplanet data.", field="astrophysics",
+                    source="nasa-exoplanets", database=db, seed=5,
+                )
+            with patch.object(NasaExoplanetArchive, "fetch", side_effect=URLError("offline")):
+                cached = run_investigation(
+                    "Test cached exoplanet data.", field="astrophysics",
+                    source="nasa-exoplanets", database=db, seed=5,
+                )
+                cached_again = run_investigation(
+                    "Test cached exoplanet data.", field="astrophysics",
+                    source="nasa-exoplanets", database=db, seed=5,
+                )
+
+        retrieval = next(event for event in cached["events"]
+                         if event["stage"] == "evidence_retrieval")
+        self.assertEqual(retrieval["status"], "cached_fallback")
+        self.assertEqual(cached["dataset"]["sha256"], original["dataset"]["sha256"])
+        self.assertTrue(cached["dataset"]["provenance"]["cache_fallback"])
+        self.assertEqual(
+            cached["dataset"]["provenance"]["cached_from_investigation"], original["id"]
+        )
+        self.assertEqual(cached["dataset"]["provenance"]["retrieved_at"], "fixture time")
+        self.assertTrue(any("archive was not refreshed" in note for note in cached["notes"]))
+        self.assertFalse(cached["validation"]["independent_dataset_validation"])
+        self.assertEqual(
+            cached_again["dataset"]["provenance"]["cached_from_investigation"], original["id"]
+        )
+        self.assertEqual(
+            cached_again["dataset"]["provenance"]["cache_reused_from_investigation"],
+            cached["id"],
+        )
+
+    def test_nasa_source_rejects_unsupported_response_before_network_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("urllib.request.urlopen", side_effect=AssertionError("network must not run")):
+                with self.assertRaisesRegex(ValueError, "supports output variable P only"):
+                    run_investigation(
+                        "Explore exoplanet orbital periods.", field="astrophysics",
+                        source="nasa-exoplanets", outputs=["a"],
+                        database=Path(directory) / "research.sqlite3",
+                    )
 
     def test_nasa_tap_client_parses_only_finite_positive_records(self):
         rows = ["pl_name,pl_orbper,pl_orbpererr1,pl_orbpererr2,"
@@ -327,12 +431,19 @@ class IntegratedResearchTests(unittest.TestCase):
         force[0] = np.nan
         data = {"F": force, "m": mass, "a": acceleration}
         units = {"F": "N", "m": "kg", "a": "m/s^2"}
+        provenance = {
+            "citation": "Controlled computational fixture; not a measurement source.",
+            "source_url": "https://example.invalid/synthetic-fixture",
+            "independent_validation": False,
+            "independence_reason": "the force values were computed from mass times acceleration",
+        }
 
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "research.sqlite3"
             first = run_investigation(
                 "Test Newtonian force scaling.", field="classical mechanics",
-                dataset=data, units=units, database=db, seed=7,
+                dataset=data, units=units, database=db, seed=7, outputs=["F"],
+                dataset_provenance=provenance,
             )
             second = continue_investigation(first["id"], database=db)
             repository = ResearchRepository(db)
@@ -344,7 +455,7 @@ class IntegratedResearchTests(unittest.TestCase):
                 "=", field="classical mechanics", limit=10
             )
             classification_search = repository.search_investigations(
-                "rediscovered_relationship", field="classical mechanics", limit=10
+                "known_relationship", field="classical mechanics", limit=10
             )
             wrong_field = repository.search_investigations(
                 "newton", field="thermodynamics", limit=10
@@ -355,6 +466,30 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(second["dataset"]["sha256"], first["dataset"]["sha256"])
         self.assertEqual(second["dataset"]["units"], units)
         self.assertEqual(second["dataset"]["rows"], first["dataset"]["rows"])
+        self.assertEqual(
+            second["reproducibility"]["input_configuration"]["outputs"], ["F"]
+        )
+        self.assertEqual(
+            second["reproducibility"]["input_configuration"]["memory_path"],
+            first["reproducibility"]["input_configuration"]["memory_path"],
+        )
+        self.assertEqual(second["dataset"]["provenance"]["external_provenance"], provenance)
+        self.assertFalse(second["research_memory"]["updated"])
+        self.assertEqual(second["hypotheses"][0]["classification"], "known_relationship")
+        self.assertEqual(
+            second["validation"]["catalog_model_comparisons"][0]
+            ["independent_dataset_validation"], False
+        )
+        self.assertEqual(
+            second["validation"]["catalog_model_comparisons"][0]["classification"],
+            "known_relationship_consistency_only",
+        )
+        self.assertIn(
+            "not independent: the force values were computed",
+            second["hypotheses"][0]["validation"]["data_independence"],
+        )
+        self.assertEqual(second["gap"]["status"], "known_relation_consistency_only")
+        self.assertEqual(second["experiment_plan"]["status"], "blocked")
         self.assertEqual(next(row for row in history if row["run_id"] == second["id"])
                          ["parent_run_id"], first["id"])
         self.assertEqual(
@@ -363,6 +498,59 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertIn(first["id"], {row["run_id"] for row in equation_search})
         self.assertIn(first["id"], {row["run_id"] for row in classification_search})
         self.assertEqual(wrong_field, [])
+
+    def test_non_independent_data_demotes_a_supported_candidate(self):
+        rng = np.random.default_rng(42)
+        x = np.exp(rng.uniform(-1, 2, 100))
+        z = np.exp(rng.uniform(-1, 2, 100))
+        y = 2 * x + 3 * z + rng.normal(0, 0.005, 100)
+        data = {"Y": y, "X": x, "Z": z}
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline_db = Path(directory) / "baseline.sqlite3"
+            dependent_db = Path(directory) / "dependent.sqlite3"
+            disabled_db = Path(directory) / "disabled.sqlite3"
+            baseline = run_investigation(
+                "Check a synthetic response relation.", field="general",
+                dataset=data, outputs=["Y"], database=baseline_db,
+            )
+            dependent = run_investigation(
+                "Check a synthetic response relation.", field="general",
+                dataset=data, outputs=["Y"],
+                dataset_provenance={
+                    "independent_validation": False,
+                    "independence_reason": "the response was derived from the input variables",
+                },
+                database=dependent_db,
+            )
+            disabled = run_investigation(
+                "Check a synthetic response relation.", field="general",
+                dataset=data, outputs=["Y"], database=disabled_db, memory=False,
+            )
+            continued = continue_investigation(baseline["id"], database=baseline_db)
+            continued_disabled = continue_investigation(disabled["id"], database=disabled_db)
+            self.assertTrue(Path(baseline["research_memory"]["path"]).exists())
+            self.assertFalse(Path(dependent["research_memory"]["path"]).exists())
+            self.assertFalse(Path(disabled_db.parent / "disabled.general.memory.json").exists())
+
+        baseline_hypothesis = next(
+            item for item in baseline["hypotheses"] if item["relation"] == "Y = 2*X + 3*Z"
+        )
+        dependent_hypothesis = next(
+            item for item in dependent["hypotheses"] if item["relation"] == "Y = 2*X + 3*Z"
+        )
+        self.assertEqual(baseline_hypothesis["classification"], "supported_candidate")
+        self.assertEqual(dependent_hypothesis["classification"], "promising_hypothesis")
+        self.assertEqual(dependent_hypothesis["confidence"]["level"], "low")
+        self.assertEqual(dependent["experiment_plan"]["status"], "blocked")
+        self.assertFalse(dependent["research_memory"]["updated"])
+        self.assertEqual(
+            continued["research_memory"]["path"], baseline["research_memory"]["path"]
+        )
+        self.assertIsNone(disabled["research_memory"]["path"])
+        self.assertFalse(disabled["research_memory"]["updated"])
+        self.assertIsNone(continued_disabled["research_memory"]["path"])
+        self.assertFalse(continued_disabled["research_memory"]["updated"])
 
     def test_continuation_rejects_a_modified_original_file(self):
         rng = np.random.default_rng(2160)
@@ -401,7 +589,7 @@ class IntegratedResearchTests(unittest.TestCase):
             report = run_investigation(
                 "Does net force scale with mass and acceleration?",
                 field="classical mechanics", dataset=csv_path, units=units,
-                database=db, seed=10, accept_err=0.02,
+                database=db, seed=10, accept_err=0.02, outputs=["F"],
             )
             stored = ResearchRepository(db).get_investigation(report["id"])
 
@@ -410,6 +598,7 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(len(report["dataset"]["sha256"]), 64)
         self.assertIn("raw local file bytes", report["dataset"]["digest_scope"])
         self.assertEqual(report["dataset"]["units"], units)
+        self.assertEqual(report["reproducibility"]["input_configuration"]["outputs"], ["F"])
         self.assertFalse(report["validation"]["final_holdout_used_for_selection"])
         self.assertTrue(any(h["classification"] == "rediscovered_relationship"
                             and h["validation"]["held_out_median_relative_error"] < 0.02
@@ -463,6 +652,7 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(report["validation"]["measurement_uncertainty"]["status"],
                          "diagnostic_only")
         self.assertFalse(report["validation"]["measurement_uncertainty"]["used_for_fit_or_acceptance"])
+        self.assertEqual(report["experiment_plan"]["status"], "blocked")
         self.assertTrue(any(h["classification"] == "known_relationship"
                             for h in report["hypotheses"]))
         for setting in report["experiment_plan"].get("settings", []):
