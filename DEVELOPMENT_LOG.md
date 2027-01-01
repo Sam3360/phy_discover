@@ -12,7 +12,8 @@
   saved datasets/snapshots, source digests, held-out validation, persistent history, and Markdown
   and JSON exports.
 - Added direct held-out checks of compatible catalog equations, cautious model-mismatch questions,
-  local known-equation matching, and explicit limits on claims of novelty.
+  training-split-only unadjusted residual-association leads for omitted variables, local
+  known-equation matching, and explicit limits on claims of novelty.
 - Added proposed follow-up settings that stay within observed central input ranges, rank competing
   point predictions by relative spread using a disclosed 5% screening threshold, and disclose when
   candidates are not separated. Proposals are unperformed and do not account for measurement
@@ -23,10 +24,10 @@
 
 ### Verified
 
-- The full test suite passes: 23 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 25 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
-  mismatch reporting, research persistence, and competing-model setting ranking. These are
-  implementation tests, not experimental evidence.
+  mismatch reporting, exploratory residual-association leads, research persistence, and
+  competing-model setting ranking. These are implementation tests, not experimental evidence.
 - The NASA client and Kepler path are tested using mocked data only. Catalog-parameter agreement
   is explicitly not called independent validation because semi-major-axis entries may be derived
   from the tested relationship.

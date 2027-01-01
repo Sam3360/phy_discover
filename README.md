@@ -174,6 +174,10 @@ called a possible model discrepancy only when it clears the holdout threshold an
 improves held-out error over a matching catalogued model; otherwise it explicitly requires more
 evidence or literature review. These thresholds are heuristic, not calibrated probabilities or
 proof of a scientific gap.
+For failed catalog models, the report also screens training-split residuals for unadjusted rank
+association with variables omitted from that equation. These are exploratory leads without
+significance correction or causal interpretation and should be tested under controlled, independent
+conditions.
 The NASA integration uses catalog parameters rather than raw measurements, performs only a
 first-order uncertainty diagnostic (not uncertainty-weighted fitting or acceptance), and uses a
 documented negligible-companion-mass approximation.

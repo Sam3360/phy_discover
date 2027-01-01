@@ -786,6 +786,46 @@ def _hypothesis_dict(entry, threshold):
     }
 
 
+def _average_ranks(values):
+    order = np.argsort(values, kind="mergesort")
+    ranks = np.empty(len(values), dtype=float)
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and values[order[end]] == values[order[start]]:
+            end += 1
+        ranks[order[start:end]] = (start + end - 1) / 2 + 1
+        start = end
+    return ranks
+
+
+def _residual_association_screen(relation, bundle, min_rows=10, min_abs_rho=0.5):
+    """Find unadjusted rank-association leads using only training observations."""
+    train = bundle.train
+    with np.errstate(all="ignore"):
+        residual = np.asarray(relation.residual(train.cols), dtype=float)
+    leads = []
+    for variable in sorted(set(train.cols) - relation.variables()):
+        values = np.asarray(train.cols[variable], dtype=float)
+        valid = np.isfinite(residual) & np.isfinite(values)
+        x, y = values[valid], residual[valid]
+        if len(x) < min_rows or np.ptp(x) <= 1e-12 * max(1.0, float(np.max(np.abs(x)))):
+            continue
+        rho = float(np.corrcoef(_average_ranks(x), _average_ranks(y))[0, 1])
+        if math.isfinite(rho) and abs(rho) >= min_abs_rho:
+            leads.append({
+                "variable": variable,
+                "spearman_rho": rho,
+                "rows": int(len(x)),
+                "screen": "unadjusted rank association on training observations only",
+                "interpretation": (
+                    "exploratory lead only; confounding, multiple testing, and causality "
+                    "were not assessed"
+                ),
+            })
+    return sorted(leads, key=lambda item: abs(item["spearman_rho"]), reverse=True)
+
+
 def _experiment_plan(entries, bundle, threshold):
     entries = [e for e in entries
                if _candidate_classification(e, threshold) != "rejected"]
@@ -1079,6 +1119,12 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "dimensions": dimensions,
             "validation_strategy": result.bundle.validation_strategy,
             "independent_dataset_validation": not nasa_data,
+            "residual_association_leads": _residual_association_screen(relation, result.bundle),
+            "residual_association_screen_settings": {
+                "method": "Spearman rank association, unadjusted, training split only",
+                "minimum_complete_rows": 10,
+                "minimum_absolute_spearman_rho": 0.5,
+            },
         })
     uncertainty_diagnostic = _measurement_uncertainty_diagnostic(
         dataset, source_info if nasa_data else None
@@ -1171,6 +1217,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                     "candidate_model": entry.rel.text(),
                     "known_model_held_out_error": known_error,
                     "candidate_held_out_error": candidate_error,
+                    "residual_association_leads": baseline["residual_association_leads"],
                 })
     if nasa_data and known_matches:
         gap = {
@@ -1196,7 +1243,10 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "unexplained": [item["candidate_model"] for item in model_discrepancies],
             "evidence": model_discrepancies,
             "why_it_matters": "The established model may omit variables or conditions relevant to this dataset.",
-            "testable_question": "Does the improvement persist in a separately collected experiment under controlled conditions?",
+            "testable_question": (
+                "Does the improvement and any training-split residual association persist in a "
+                "separately collected experiment under controlled conditions?"
+            ),
             "confidence": {
                 "level": "low",
                 "basis": "Heuristic error comparison on one dataset; not calibrated and not a literature search.",
@@ -1216,11 +1266,15 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                 {"equation": model["equation"],
                  "held_out_error": model["held_out_error"],
                  "validation_error": model["validation_error"],
-                 "dimensions": model["dimensions"]}
+                 "dimensions": model["dimensions"],
+                 "training_residual_association_leads": model["residual_association_leads"]}
                 for model in known_model_failures
             ],
             "why_it_matters": "The data may lie outside the equation's assumptions or expose an unmodeled effect.",
-            "testable_question": "Do the residuals persist after checking the equation's assumptions, calibration, and controlled conditions?",
+            "testable_question": (
+                "Do residuals from the known equation co-vary with any flagged variables in a "
+                "controlled, independently collected repeat after checking its assumptions and calibration?"
+            ),
             "confidence": {
                 "level": "low",
                 "basis": "A single dataset's held-out residuals do not identify their physical cause.",
@@ -1327,6 +1381,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "Catalog claims are curated pointers; source pages and all scientific assumptions should be reviewed before use.",
             "The bundled equation catalog is small and is not a substitute for literature review.",
             "The discovery engine does not weight fits or candidate acceptance by per-observation uncertainties; only the NASA Kepler diagnostic propagates them to a first-order residual check.",
+            "Residual association leads are unadjusted training-split screens without significance testing; they do not establish omitted-variable effects or causality.",
             "Catalog datasets are not necessarily raw observations and may contain selection/systematic effects.",
             "Candidate equations describe association, not causation or confirmed new physics.",
         ],

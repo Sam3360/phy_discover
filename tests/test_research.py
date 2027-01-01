@@ -12,6 +12,7 @@ from phy_research import (
     NasaExoplanetArchive,
     ResearchRepository,
     _experiment_plan,
+    _residual_association_screen,
     continue_investigation,
     render_markdown,
     run_investigation,
@@ -125,6 +126,28 @@ class KnowledgeBaseTests(unittest.TestCase):
 
 
 class IntegratedResearchTests(unittest.TestCase):
+    def test_known_model_residual_screen_flags_unadjusted_training_leads(self):
+        x = np.linspace(0.5, 2.0, 40)
+        resistance = np.linspace(2.0, 4.0, 40)
+        temperature = np.linspace(100.0, 300.0, 40)
+        voltage = x * resistance * (1 + 0.001 * temperature)
+        relation = engine.Relation(
+            engine.Feature.mono({"V": 1}),
+            [(1, engine.Feature.mono({"I": 1, "R": 1}))],
+        )
+        bundle = SimpleNamespace(
+            train=SimpleNamespace(cols={
+                "V": voltage, "I": x, "R": resistance, "T": temperature,
+            })
+        )
+
+        leads = _residual_association_screen(relation, bundle)
+
+        self.assertEqual([lead["variable"] for lead in leads], ["T"])
+        self.assertAlmostEqual(leads[0]["spearman_rho"], 1.0)
+        self.assertIn("training observations only", leads[0]["screen"])
+        self.assertIn("causality were not assessed", leads[0]["interpretation"])
+
     def test_experiment_design_ranks_settings_that_separate_competing_models(self):
         x = np.linspace(1, 10, 100)
         linear = engine.Relation(
@@ -230,6 +253,47 @@ class IntegratedResearchTests(unittest.TestCase):
             report["validation"]["catalog_model_comparisons"][0]["held_out_error"], 0.02
         )
         self.assertIn("testable_question", report["gap"])
+
+    def test_gap_report_surfaces_temperature_as_an_exploratory_residual_lead(self):
+        rng = np.random.default_rng(77)
+        n = 120
+        current = np.exp(rng.uniform(np.log(0.1), np.log(3), n))
+        resistance = np.exp(rng.uniform(np.log(2), np.log(20), n))
+        temperature = rng.uniform(100, 300, n)
+        voltage = current * resistance * (1 + 0.001 * temperature) * (
+            1 + rng.normal(0, 0.001, n)
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_investigation(
+                "Check whether Ohm-law residuals co-vary with temperature.",
+                field="electromagnetism",
+                dataset={"V": voltage, "I": current, "R": resistance, "T": temperature},
+                units={"V": "V", "I": "A", "R": "ohm", "T": "K"},
+                database=Path(directory) / "research.sqlite3", seed=9,
+            )
+
+        comparison = next(
+            item for item in report["validation"]["catalog_model_comparisons"]
+            if item["id"] == "ohms-law"
+        )
+        self.assertEqual(report["gap"]["status"], "known_model_mismatch_requires_investigation")
+        self.assertEqual(
+            comparison["residual_association_leads"][0]["variable"], "T"
+        )
+        self.assertEqual(
+            comparison["residual_association_screen_settings"]["minimum_complete_rows"], 10
+        )
+        self.assertEqual(
+            comparison["residual_association_screen_settings"]["minimum_absolute_spearman_rho"],
+            0.5,
+        )
+        self.assertIn(
+            "training observations only",
+            comparison["residual_association_leads"][0]["screen"],
+        )
+        self.assertIn("not evidence of new physics", report["gap"]["summary"])
+        self.assertIn("independently collected repeat", report["gap"]["testable_question"])
 
     def test_investigation_continues_from_its_saved_snapshot(self):
         rng = np.random.default_rng(216)
