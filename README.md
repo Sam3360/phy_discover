@@ -170,10 +170,13 @@ phy-discover research autonomous --field "classical mechanics" --data-dir data/ 
 
 `research autonomous` creates or resumes a persistent SQLite-backed queue of investigations
 based on reviewed, machine-readable local knowledge claims. Each task selects evidence in this
-order: unit-compatible local CSV files (headers such as `F [N],m [kg],a [m/s^2]`), the supported
-NASA exoplanet source for the Kepler claim, and — only when `--simulate` is given — a clearly
-labelled simulation generated from the catalog equation itself. Simulation is **off by default**.
-A lack of usable data produces an honest inconclusive investigation.
+order: unit-compatible local CSV files (headers such as `F [N],m [kg],a [m/s^2]`), HTTPS CSV URLs
+given with `--dataset-url` (repeatable; headers must match the claim variables and units), the
+supported NASA exoplanet source for the Kepler claim, and — only when `--simulate` is given — a
+clearly labelled simulation generated from the catalog equation itself. Simulation is **off by
+default**. A lack of usable data produces an honest inconclusive investigation. Downloaded CSV
+content is treated as user-provided unclassified evidence with its URL, retrieval time, and raw
+SHA-256 digest; the tool does not search for or guess dataset URLs by itself.
 
 ```bash
 phy-discover research autonomous --field classical mechanics --data-dir data/ --recursive \
@@ -193,11 +196,16 @@ attempts, to prevent duplicate work.
 
 When an investigation finishes, its report's testable question or missing-evidence item is
 queued as a follow-up task (capped by `--max-follow-ups`). Follow-up tasks need new
-unit-compatible evidence; they exclude the parent dataset by digest and never use simulations.
+unit-compatible evidence; they exclude the parent dataset files, digests, and URL and never use
+simulations, so parent files are not reused when more files are added. Tasks are claimed
+atomically in SQLite, and a failure while selecting evidence is recorded on that task instead
+of aborting the whole invocation. Transient network/timeout failures are retried once on resume,
+including a network failure while retrieving a dataset URL or the NASA catalog.
 Every run writes a Markdown and JSON summary plus the individual investigation Markdown, JSON,
-and SVG files. The summary distinguishes observed, published, catalogue, simulated, and
-unclassified evidence categories. Reports state model comparisons, held-out errors, dimensions,
-uncertainty diagnostics, experiment-plan status, and limitations. These autonomous runs are
+and SVG files. The summary and each investigation report distinguish observed, published,
+catalogue, simulated, and unclassified evidence, and show source provenance and raw digests.
+Reports state model comparisons, held-out errors, dimensions, uncertainty diagnostics,
+experiment-plan status, and limitations. These autonomous runs are
 software workflows: they do not establish new physics, and simulated results remain labelled
 software checks.
 
