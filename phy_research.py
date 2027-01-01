@@ -296,6 +296,8 @@ _DEFAULT_LAWS = (
     },
 )
 
+_KNOWLEDGE_SCHEMA = "phy-discover-knowledge/v1"
+
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -361,7 +363,8 @@ class ResearchRepository:
                     assumptions_json TEXT NOT NULL,
                     conditions TEXT NOT NULL,
                     relation_json TEXT NOT NULL,
-                    source_id TEXT NOT NULL REFERENCES sources(source_id)
+                    source_id TEXT NOT NULL REFERENCES sources(source_id),
+                    review_status TEXT NOT NULL DEFAULT 'curated'
                 );
                 CREATE TABLE IF NOT EXISTS claim_versions (
                     claim_id TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
@@ -369,6 +372,28 @@ class ResearchRepository:
                     recorded_at TEXT NOT NULL,
                     record_json TEXT NOT NULL,
                     PRIMARY KEY (claim_id, version_sha256)
+                );
+                CREATE TABLE IF NOT EXISTS concepts (
+                    concept_id TEXT PRIMARY KEY,
+                    field TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    source_id TEXT NOT NULL REFERENCES sources(source_id)
+                );
+                CREATE TABLE IF NOT EXISTS concept_versions (
+                    concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,
+                    version_sha256 TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    PRIMARY KEY (concept_id, version_sha256)
+                );
+                CREATE TABLE IF NOT EXISTS concept_relations (
+                    source_concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,
+                    target_concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,
+                    relation_type TEXT NOT NULL,
+                    source_id TEXT NOT NULL REFERENCES sources(source_id),
+                    PRIMARY KEY (source_concept_id, target_concept_id, relation_type, source_id)
                 );
                 CREATE TABLE IF NOT EXISTS investigations (
                     run_id TEXT PRIMARY KEY,
@@ -404,6 +429,12 @@ class ResearchRepository:
                     "ALTER TABLE investigations ADD COLUMN parent_run_id "
                     "TEXT REFERENCES investigations(run_id)"
                 )
+            claim_columns = {row["name"] for row in db.execute("PRAGMA table_info(claims)")}
+            if "review_status" not in claim_columns:
+                db.execute(
+                    "ALTER TABLE claims ADD COLUMN review_status "
+                    "TEXT NOT NULL DEFAULT 'curated'"
+                )
 
     def seed_builtin_knowledge(self):
         with self.connect() as db:
@@ -430,17 +461,18 @@ class ResearchRepository:
                 db.execute(
                     """INSERT INTO claims
                        (claim_id,field,title,equation,variables_json,assumptions_json,
-                        conditions,relation_json,source_id)
-                       VALUES (?,?,?,?,?,?,?,?,?)
+                        conditions,relation_json,source_id,review_status)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(claim_id) DO UPDATE SET
                          field=excluded.field,title=excluded.title,equation=excluded.equation,
                          variables_json=excluded.variables_json,
                          assumptions_json=excluded.assumptions_json,conditions=excluded.conditions,
-                         relation_json=excluded.relation_json,source_id=excluded.source_id""",
+                         relation_json=excluded.relation_json,source_id=excluded.source_id,
+                         review_status=excluded.review_status""",
                     (item["id"], item["field"], item["title"], item["equation"],
                      json.dumps(item["variables"], sort_keys=True),
                      json.dumps(item["assumptions"]), item["conditions"],
-                     json.dumps(item["relation"], sort_keys=True), src_id),
+                     json.dumps(item["relation"], sort_keys=True), src_id, "curated"),
                 )
                 record = json.dumps(item, sort_keys=True, separators=(",", ":"))
                 version = hashlib.sha256(record.encode("utf-8")).hexdigest()
@@ -448,6 +480,247 @@ class ResearchRepository:
                     "INSERT OR IGNORE INTO claim_versions VALUES (?,?,?,?)",
                     (item["id"], version, _utc_now(), record),
                 )
+
+    @staticmethod
+    def _validate_knowledge_document(document):
+        if not isinstance(document, dict) or document.get("schema") != _KNOWLEDGE_SCHEMA:
+            raise ValueError(f"Knowledge import must use schema {_KNOWLEDGE_SCHEMA!r}")
+        sources = document.get("sources", [])
+        claims = document.get("claims", [])
+        concepts = document.get("concepts", [])
+        relations = document.get("concept_relations", [])
+        if not all(isinstance(items, list) for items in (sources, claims, concepts, relations)):
+            raise ValueError("sources, claims, concepts, and concept_relations must be arrays")
+        source_ids = set()
+        source_urls = set()
+        for source in sources:
+            if not isinstance(source, dict):
+                raise ValueError("Each source must be an object")
+            for key in ("id", "title", "url", "organization", "type"):
+                if not isinstance(source.get(key), str) or not source[key].strip():
+                    raise ValueError(f"Each source requires a non-empty {key}")
+            parsed_url = urllib.parse.urlparse(source["url"])
+            if parsed_url.scheme != "https" or not parsed_url.netloc:
+                raise ValueError("Scientific source URLs must use HTTPS")
+            if not isinstance(source.get("metadata", {}), dict):
+                raise ValueError(f"Metadata for source {source['id']!r} must be an object")
+            if source["url"] in source_urls:
+                raise ValueError(f"Duplicate source URL: {source['url']}")
+            source_urls.add(source["url"])
+            if source["id"] in source_ids:
+                raise ValueError(f"Duplicate source id: {source['id']}")
+            source_ids.add(source["id"])
+
+        concept_ids = set()
+        for concept in concepts:
+            if not isinstance(concept, dict):
+                raise ValueError("Each concept must be an object")
+            for key in ("id", "field", "title", "description", "source_id"):
+                if not isinstance(concept.get(key), str) or not concept[key].strip():
+                    raise ValueError(f"Each concept requires a non-empty {key}")
+            if concept["id"] in concept_ids:
+                raise ValueError(f"Duplicate concept id: {concept['id']}")
+            if concept["source_id"] not in source_ids:
+                raise ValueError(f"Unknown source for concept {concept['id']!r}")
+            concept_ids.add(concept["id"])
+            metadata = concept.get("metadata", {})
+            if not isinstance(metadata, dict):
+                raise ValueError(f"Concept metadata for {concept['id']!r} must be an object")
+
+        claim_ids = set()
+        for claim in claims:
+            if not isinstance(claim, dict):
+                raise ValueError("Each claim must be an object")
+            for key in (
+                "id", "field", "title", "equation", "variables", "assumptions",
+                "conditions", "source_id",
+            ):
+                if key not in claim:
+                    raise ValueError(f"Each claim requires {key}")
+            if any(not isinstance(claim[key], str) or not claim[key].strip()
+                   for key in ("id", "field", "title", "equation", "conditions", "source_id")):
+                raise ValueError("Claim identifiers, descriptions, equation, and source must be non-empty strings")
+            if claim["id"] in claim_ids:
+                raise ValueError(f"Duplicate claim id: {claim['id']}")
+            if claim.get("review_status", "unreviewed") not in ("reviewed", "unreviewed"):
+                raise ValueError(
+                    f"Claim {claim['id']!r} review_status must be 'reviewed' or 'unreviewed'"
+                )
+            if claim["source_id"] not in source_ids:
+                raise ValueError(f"Unknown source for claim {claim['id']!r}")
+            if not isinstance(claim["variables"], dict) or not claim["variables"]:
+                raise ValueError(f"Claim {claim['id']!r} requires variable definitions")
+            for variable, definition in claim["variables"].items():
+                if (not isinstance(variable, str) or not variable
+                        or not isinstance(definition, dict)
+                        or not isinstance(definition.get("meaning"), str)
+                        or not isinstance(definition.get("unit"), str)):
+                    raise ValueError(f"Invalid variable definition in claim {claim['id']!r}")
+            if not isinstance(claim["assumptions"], list) or not all(
+                isinstance(item, str) for item in claim["assumptions"]
+            ):
+                raise ValueError(f"Claim assumptions for {claim['id']!r} must be strings")
+            relation = claim.get("relation")
+            if relation is not None:
+                if (not isinstance(relation, dict)
+                        or not isinstance(relation.get("lhs"), dict)
+                        or not isinstance(relation.get("rhs"), list)
+                        or not relation["lhs"] or not relation["rhs"]):
+                    raise ValueError(f"Invalid relation structure for claim {claim['id']!r}")
+                terms = [*relation["lhs"].values()]
+                for term in relation["rhs"]:
+                    if not isinstance(term, dict) or not isinstance(term.get("powers"), dict):
+                        raise ValueError(f"Invalid right-hand term in claim {claim['id']!r}")
+                    terms.append(term.get("coefficient"))
+                    terms.extend(term["powers"].values())
+                if any(not isinstance(value, (int, float)) or not math.isfinite(value)
+                       for value in terms):
+                    raise ValueError(f"Relation values for {claim['id']!r} must be finite numbers")
+                variables = set(claim["variables"])
+                if not set(relation["lhs"]) <= variables or any(
+                    not set(term["powers"]) <= variables for term in relation["rhs"]
+                ):
+                    raise ValueError(f"Relation variables for {claim['id']!r} must be documented")
+            claim_ids.add(claim["id"])
+
+        for relation in relations:
+            if not isinstance(relation, dict):
+                raise ValueError("Each concept relation must be an object")
+            for key in ("from", "to", "type", "source_id"):
+                if not isinstance(relation.get(key), str) or not relation[key].strip():
+                    raise ValueError(f"Concept relations require a non-empty {key}")
+            if relation["from"] not in concept_ids or relation["to"] not in concept_ids:
+                raise ValueError("Concept relation endpoints must be present in the imported concepts")
+            if relation["source_id"] not in source_ids:
+                raise ValueError("Concept relation must cite a source in the import")
+        return document
+
+    def import_knowledge(self, document, imported_from=None, payload_sha256=None):
+        """Validate and atomically import source-attributed claims/concepts."""
+        self._validate_knowledge_document(document)
+        imported_at = _utc_now()
+        source_rows = []
+        for item in document.get("sources", []):
+            metadata = dict(item.get("metadata", {}))
+            metadata["imported_at"] = imported_at
+            metadata["imported_from"] = imported_from
+            metadata["payload_sha256"] = payload_sha256
+            metadata["scientific_content_reviewed"] = False
+            source_rows.append((item, metadata))
+        with self.connect() as db:
+            for item, metadata in source_rows:
+                db.execute(
+                    """INSERT INTO sources
+                       (source_id,title,url,organization,source_type,metadata_json)
+                       VALUES (?,?,?,?,?,?)
+                       ON CONFLICT(source_id) DO UPDATE SET
+                         title=excluded.title,url=excluded.url,
+                         organization=excluded.organization,source_type=excluded.source_type,
+                         metadata_json=excluded.metadata_json""",
+                    (item["id"], item["title"], item["url"], item["organization"],
+                     item["type"], json.dumps(metadata, sort_keys=True)),
+                )
+            for item in document.get("concepts", []):
+                db.execute(
+                    """INSERT INTO concepts
+                       (concept_id,field,title,description,metadata_json,source_id)
+                       VALUES (?,?,?,?,?,?)
+                       ON CONFLICT(concept_id) DO UPDATE SET
+                         field=excluded.field,title=excluded.title,
+                         description=excluded.description,metadata_json=excluded.metadata_json,
+                         source_id=excluded.source_id""",
+                    (item["id"], item["field"], item["title"], item["description"],
+                     json.dumps(item.get("metadata", {}), sort_keys=True), item["source_id"]),
+                )
+                record = json.dumps(item, sort_keys=True, separators=(",", ":"))
+                version = hashlib.sha256(record.encode("utf-8")).hexdigest()
+                db.execute(
+                    "INSERT OR IGNORE INTO concept_versions VALUES (?,?,?,?)",
+                    (item["id"], version, imported_at, record),
+                )
+            for item in document.get("claims", []):
+                source_id = item["source_id"]
+                db.execute(
+                    """INSERT INTO claims
+                       (claim_id,field,title,equation,variables_json,assumptions_json,
+                        conditions,relation_json,source_id,review_status)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(claim_id) DO UPDATE SET
+                         field=excluded.field,title=excluded.title,equation=excluded.equation,
+                         variables_json=excluded.variables_json,
+                         assumptions_json=excluded.assumptions_json,conditions=excluded.conditions,
+                         relation_json=excluded.relation_json,source_id=excluded.source_id,
+                         review_status=excluded.review_status""",
+                    (item["id"], item["field"], item["title"], item["equation"],
+                     json.dumps(item["variables"], sort_keys=True),
+                     json.dumps(item["assumptions"]), item["conditions"],
+                     json.dumps(item.get("relation"), sort_keys=True), source_id,
+                     item.get("review_status", "unreviewed")),
+                )
+                record = json.dumps(item, sort_keys=True, separators=(",", ":"))
+                version = hashlib.sha256(record.encode("utf-8")).hexdigest()
+                db.execute(
+                    "INSERT OR IGNORE INTO claim_versions VALUES (?,?,?,?)",
+                    (item["id"], version, imported_at, record),
+                )
+            for item in document.get("concept_relations", []):
+                db.execute(
+                    """INSERT OR IGNORE INTO concept_relations
+                       (source_concept_id,target_concept_id,relation_type,source_id)
+                       VALUES (?,?,?,?)""",
+                    (item["from"], item["to"], item["type"], item["source_id"]),
+                )
+        return {
+            "sources": len(source_rows),
+            "claims": len(document.get("claims", [])),
+            "concepts": len(document.get("concepts", [])),
+            "concept_relations": len(document.get("concept_relations", [])),
+            "imported_at": imported_at,
+            "payload_sha256": payload_sha256,
+        }
+
+    def export_knowledge(self):
+        with self.connect() as db:
+            sources = db.execute(
+                "SELECT * FROM sources ORDER BY source_id"
+            ).fetchall()
+            claims = db.execute(
+                "SELECT * FROM claims ORDER BY claim_id"
+            ).fetchall()
+            concepts = db.execute(
+                "SELECT * FROM concepts ORDER BY concept_id"
+            ).fetchall()
+            relations = db.execute(
+                "SELECT * FROM concept_relations ORDER BY source_concept_id,target_concept_id"
+            ).fetchall()
+        return {
+            "schema": _KNOWLEDGE_SCHEMA,
+            "sources": [{
+                "id": item["source_id"], "title": item["title"], "url": item["url"],
+                "organization": item["organization"], "type": item["source_type"],
+                "metadata": json.loads(item["metadata_json"]),
+            } for item in sources],
+            "claims": [{
+                "id": item["claim_id"], "field": item["field"], "title": item["title"],
+                "equation": item["equation"], "variables": json.loads(item["variables_json"]),
+                "assumptions": json.loads(item["assumptions_json"]),
+                "conditions": item["conditions"],
+                "relation": json.loads(item["relation_json"]), "source_id": item["source_id"],
+                "review_status": (
+                    "reviewed" if item["review_status"] == "curated"
+                    else item["review_status"]
+                ),
+            } for item in claims],
+            "concepts": [{
+                "id": item["concept_id"], "field": item["field"], "title": item["title"],
+                "description": item["description"], "metadata": json.loads(item["metadata_json"]),
+                "source_id": item["source_id"],
+            } for item in concepts],
+            "concept_relations": [{
+                "from": item["source_concept_id"], "to": item["target_concept_id"],
+                "type": item["relation_type"], "source_id": item["source_id"],
+            } for item in relations],
+        }
 
     def search(self, query="", field=None, limit=30):
         query = query.strip().casefold()
@@ -464,12 +737,58 @@ class ResearchRepository:
             args.extend([f"%{query}%"] * 6)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         sql = """SELECT c.*,s.title AS source_title,s.url AS source_url,
-                        s.organization,s.source_type
+                        s.organization,s.source_type,s.metadata_json AS source_metadata_json
                  FROM claims c JOIN sources s ON s.source_id=c.source_id""" + where + \
             " ORDER BY c.field,c.title LIMIT ?"
         with self.connect() as db:
             rows = db.execute(sql, (*args, int(limit))).fetchall()
         return [self._claim_dict(row) for row in rows]
+
+    def search_concepts(self, query="", field=None, limit=30):
+        query = query.strip().casefold()
+        clauses, args = [], []
+        if field and field.casefold() not in ("all", "general"):
+            clauses.append("lower(c.field)=?")
+            args.append(field.casefold())
+        if query:
+            clauses.append(
+                "(lower(c.title) LIKE ? OR lower(c.description) LIKE ? OR "
+                "lower(c.field) LIKE ? OR lower(c.metadata_json) LIKE ?)"
+            )
+            args.extend([f"%{query}%"] * 4)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        sql = """SELECT c.*,s.title AS source_title,s.url AS source_url,
+                        s.organization,s.source_type,s.metadata_json AS source_metadata_json
+                 FROM concepts c JOIN sources s ON s.source_id=c.source_id""" + where + \
+            " ORDER BY c.field,c.title LIMIT ?"
+        with self.connect() as db:
+            rows = db.execute(sql, (*args, int(limit))).fetchall()
+        return [{
+            "id": row["concept_id"], "field": row["field"], "title": row["title"],
+            "description": row["description"], "metadata": json.loads(row["metadata_json"]),
+            "source": {"title": row["source_title"], "url": row["source_url"],
+                       "organization": row["organization"], "type": row["source_type"],
+                       "metadata": json.loads(row["source_metadata_json"])},
+        } for row in rows]
+
+    def concept_relations(self, concept_id):
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT r.relation_type,r.source_id,s.title AS source_title,s.url AS source_url,
+                          target.concept_id AS target_id,target.title AS target_title
+                   FROM concept_relations r
+                   JOIN concepts target ON target.concept_id=r.target_concept_id
+                   JOIN sources s ON s.source_id=r.source_id
+                   WHERE r.source_concept_id=?
+                   ORDER BY target.field,target.title,r.relation_type""",
+                (concept_id,),
+            ).fetchall()
+        return [{
+            "type": row["relation_type"],
+            "target": {"id": row["target_id"], "title": row["target_title"]},
+            "source": {"id": row["source_id"], "title": row["source_title"],
+                       "url": row["source_url"]},
+        } for row in rows]
 
     @staticmethod
     def _claim_dict(row):
@@ -478,11 +797,15 @@ class ResearchRepository:
             "equation": row["equation"], "variables": json.loads(row["variables_json"]),
             "assumptions": json.loads(row["assumptions_json"]), "conditions": row["conditions"],
             "relation": json.loads(row["relation_json"]),
+            "review_status": row["review_status"],
             "source": {"title": row["source_title"], "url": row["source_url"],
-                       "organization": row["organization"], "type": row["source_type"]},
+                       "organization": row["organization"], "type": row["source_type"],
+                       "metadata": json.loads(row["source_metadata_json"])},
         }
 
     def relation_for(self, claim):
+        if claim.get("review_status") == "unreviewed":
+            return None
         rel = claim["relation"]
         if rel is None:
             return None
@@ -1457,9 +1780,17 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         events.append({"stage": "continuation", "status": "started",
                        "detail": f"Continuing investigation {parent_run_id}."})
     references = repo.search(query="", field=field, limit=100)
+    background_concepts = _concept_context(repo, question, field)
     events.append({"stage": "knowledge", "status": "complete",
-                   "detail": f"Loaded {len(references)} sourced local equation records."})
-    notify("knowledge", f"loaded {len(references)} local equation records")
+                   "detail": (
+                       f"Loaded {len(references)} sourced local equation records and "
+                       f"{len(background_concepts)} relevant sourced concepts."
+                   )})
+    notify(
+        "knowledge",
+        f"loaded {len(references)} local equation records and "
+        f"{len(background_concepts)} relevant concepts",
+    )
 
     source_info = None
     notes = []
@@ -1532,7 +1863,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "schema_version": 1, "id": run_id, "parent_run_id": parent_run_id,
             "created_at": _utc_now(),
             "question": question, "field": field, "status": "inconclusive",
-            "background": references, "gap": {
+            "background": references, "background_concepts": background_concepts, "gap": {
                 "status": "not_assessed",
                 "summary": "No empirical dataset was available; absence of data is not evidence of a research gap.",
                 "known": [r["title"] for r in references],
@@ -1982,7 +2313,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         "schema_version": 1, "id": run_id, "parent_run_id": parent_run_id,
         "created_at": _utc_now(),
         "question": question, "field": field, "status": status,
-        "background": references, "gap": gap, "hypotheses": hypotheses,
+        "background": references, "background_concepts": background_concepts,
+        "gap": gap, "hypotheses": hypotheses,
         "visualizations": visualizations,
         "validation": {
             "status": "completed" if hypotheses else "no_candidates",
@@ -2155,9 +2487,22 @@ def render_markdown(report):
     for claim in report.get("background", []):
         lines += [
             f"- **{claim['title']}** (`{claim['equation']}`), {claim['field']}. "
+            f"Review status: `{claim.get('review_status', 'unknown')}`. "
             f"Assumptions: {'; '.join(claim['assumptions'])}. "
             f"Source: [{claim['source']['title']}]({claim['source']['url']}).",
         ]
+    if report.get("background_concepts"):
+        lines += ["", "### Relevant concepts", ""]
+        for concept in report["background_concepts"]:
+            lines.append(
+                f"- **{concept['title']}** ({concept['field']}): {concept['description']} "
+                f"Source: [{concept['source']['title']}]({concept['source']['url']})."
+            )
+            for relation in concept.get("relations", []):
+                lines.append(
+                    f"  - {relation['type']}: {relation['target']['title']} "
+                    f"([source]({relation['source']['url']}))."
+                )
     gap = report["gap"]
     lines += ["", "## Research gap assessment", "",
               f"**{gap['status']}** — {gap['summary']}",
@@ -2310,10 +2655,63 @@ def render_markdown(report):
 
 
 def _print_claim(claim):
-    print(f"{claim['title']} [{claim['field']}]")
+    print(f"{claim['title']} [{claim['field']}; {claim['review_status']}]")
     print(f"  {claim['equation']}")
     print(f"  Assumptions: {'; '.join(claim['assumptions'])}")
     print(f"  Source: {claim['source']['title']} — {claim['source']['url']}")
+
+
+def _print_concept(concept, relations=()):
+    print(f"{concept['title']} [{concept['field']}]")
+    print(f"  {concept['description']}")
+    print(f"  Source: {concept['source']['title']} — {concept['source']['url']}")
+    for relation in relations:
+        print(
+            f"  {relation['type']}: {relation['target']['title']} "
+            f"(source: {relation['source']['url']})"
+        )
+
+
+def _concept_context(repository, question, field, limit=8):
+    terms = list(dict.fromkeys(
+        word.casefold() for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", question)
+    ))
+    found = {}
+    for term in terms:
+        for concept in repository.search_concepts(term, field=field, limit=limit):
+            concept["relations"] = repository.concept_relations(concept["id"])
+            found.setdefault(concept["id"], concept)
+            if len(found) >= limit:
+                return list(found.values())
+    return list(found.values())
+
+
+def _read_knowledge_payload(path=None, url=None, limit=5_000_000):
+    if path:
+        with Path(path).open("rb") as stream:
+            payload = stream.read(limit + 1)
+        imported_from = Path(path).name
+    elif url:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("Remote knowledge imports require an HTTPS URL")
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "phy-discover/0.2"}
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = response.read(limit + 1)
+            imported_from = response.geturl()
+        if urllib.parse.urlparse(imported_from).scheme != "https":
+            raise ValueError("Remote knowledge import redirected away from HTTPS")
+    else:
+        raise ValueError("Provide a local knowledge file or HTTPS URL")
+    if len(payload) > limit:
+        raise ValueError(f"Knowledge import exceeds the {limit}-byte limit")
+    try:
+        document = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Knowledge import must be valid UTF-8 JSON") from exc
+    return document, imported_from, hashlib.sha256(payload).hexdigest()
 
 
 def main(argv=None):
@@ -2324,6 +2722,12 @@ def main(argv=None):
     knowledge.add_argument("--field", default="all")
     knowledge.add_argument("--db", default="phy_research.sqlite3")
     knowledge.add_argument("--arxiv", action="store_true", help="also retrieve arXiv metadata (network required)")
+    knowledge.add_argument("--concepts", action="store_true",
+                           help="include sourced concepts and their attributed relations")
+    knowledge_import = knowledge.add_mutually_exclusive_group()
+    knowledge_import.add_argument("--import-json", help="import a phy-discover-knowledge/v1 JSON file")
+    knowledge_import.add_argument("--import-url", help="fetch a phy-discover-knowledge/v1 JSON document over HTTPS")
+    knowledge_import.add_argument("--export-json", help="export the local knowledge base to this JSON file")
 
     research = sub.add_parser("research", help="start, inspect, export, or list investigations")
     actions = research.add_subparsers(dest="action", required=True)
@@ -2384,9 +2788,43 @@ def main(argv=None):
     repo = ResearchRepository(args.db)
 
     if args.command == "knowledge":
+        if args.export_json:
+            path = Path(args.export_json)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(repo.export_knowledge(), indent=2, sort_keys=True, allow_nan=False),
+                encoding="utf-8",
+            )
+            print(f"Exported knowledge JSON to {path}")
+            return 0
+        if args.import_json or args.import_url:
+            try:
+                document, imported_from, payload_sha256 = _read_knowledge_payload(
+                    path=args.import_json, url=args.import_url
+                )
+                result = repo.import_knowledge(
+                    document, imported_from=imported_from,
+                    payload_sha256=payload_sha256,
+                )
+            except (OSError, ValueError, sqlite3.IntegrityError,
+                    urllib.error.URLError, TimeoutError) as exc:
+                parser.error(f"Could not import knowledge: {exc}")
+            print(
+                "Imported "
+                f"{result['claims']} equation claim(s), {result['concepts']} concept(s), "
+                f"{result['concept_relations']} sourced relation(s); "
+                f"payload SHA-256 {result['payload_sha256']}."
+            )
+            print("Imported claim content and source metadata have not been independently reviewed.")
+            return 0
         claims = repo.search(args.query, args.field)
         for claim in claims:
             _print_claim(claim)
+        if args.concepts:
+            concepts = repo.search_concepts(args.query, args.field)
+            for concept in concepts:
+                _print_concept(concept, repo.concept_relations(concept["id"]))
+            print(f"{len(concepts)} local concept record(s).")
         print(f"{len(claims)} local equation record(s); these are not a complete literature search.")
         if args.arxiv:
             try:

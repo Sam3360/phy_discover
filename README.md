@@ -122,12 +122,20 @@ Use `--domain NAME` (or `domain=`) to keep projects that reuse variable names ap
 
 ## Sourced knowledge and reproducible investigations
 
-The research workflow adds a local SQLite catalog of a small set of established equations,
-their variables and units, assumptions, conditions, and source URLs. It works offline:
+The research workflow adds a local SQLite catalog of established equations, variables and units,
+assumptions, conditions, source records, and a linked concept graph. Claim and concept revisions
+are recorded locally. Built-in claims are curated; externally imported claims default to
+`unreviewed` and are searchable with attribution, but are not used as established-model baselines
+until an import explicitly marks them `reviewed`. That field is an importer assertion, not an
+automated source verification. The local knowledge base works offline:
 
 ```bash
 phy-discover knowledge --field "classical mechanics"
 phy-discover knowledge kepler
+phy-discover knowledge current --field electromagnetism --concepts
+phy-discover knowledge --import-json curated-pack.json
+phy-discover knowledge --import-url https://example.org/physics-pack.json
+phy-discover knowledge --export-json knowledge-backup.json
 phy-discover research start \
   --question "Does orbital period follow the two-body Kepler scaling?" \
   --field astrophysics --source nasa-exoplanets --outputs P --out-dir research/
@@ -140,6 +148,62 @@ phy-discover research show RUN_ID
 phy-discover research export RUN_ID --format json --out investigation.json
 phy-discover research continue RUN_ID --source nasa-exoplanets
 ```
+
+Knowledge imports use the versioned `phy-discover-knowledge/v1` JSON format and require source
+records with HTTPS URLs, organization, source type, and attribution metadata. Claims contain a
+field, equation, variable meanings/units, assumptions, applicability conditions, source ID, and
+optionally a machine-readable relation compatible with the discovery engine. Concepts can be
+linked by sourced relation records. The importer validates structure and referential integrity,
+records payload hashes and import times, and maintains claim/concept revisions; it does not fetch
+or certify citations inside a local file. `--import-url` is optional, HTTPS-only and size-limited.
+Imported source content is not treated as independently reviewed simply because the URL is
+reachable. Consult the exported local knowledge JSON as a portable offline backup.
+
+An import document has this shape (omit `review_status` to keep a claim out of model matching until
+it is reviewed):
+
+```json
+{
+  "schema": "phy-discover-knowledge/v1",
+  "sources": [{
+    "id": "openstax-ohm-law",
+    "title": "OpenStax University Physics Volume 2, Ohm's Law",
+    "url": "https://openstax.org/books/university-physics-volume-2/pages/10-2-ohms-law",
+    "organization": "OpenStax",
+    "type": "textbook",
+    "metadata": {"edition": "web"}
+  }],
+  "claims": [{
+    "id": "ohms-law-custom-pack",
+    "field": "electromagnetism",
+    "title": "Ohm's law",
+    "equation": "V = I R",
+    "variables": {
+      "V": {"meaning": "potential difference", "unit": "V"},
+      "I": {"meaning": "electric current", "unit": "A"},
+      "R": {"meaning": "resistance", "unit": "ohm"}
+    },
+    "assumptions": ["ohmic component"],
+    "conditions": "Under the conditions where the component is ohmic.",
+    "relation": {"lhs": {"V": 1}, "rhs": [{"coefficient": 1, "powers": {"I": 1, "R": 1}}]},
+    "source_id": "openstax-ohm-law",
+    "review_status": "reviewed"
+  }],
+  "concepts": [{
+    "id": "electric-current",
+    "field": "electromagnetism",
+    "title": "Electric current",
+    "description": "Rate of charge transport.",
+    "metadata": {"symbol": "I", "unit": "A"},
+    "source_id": "openstax-ohm-law"
+  }],
+  "concept_relations": []
+}
+```
+
+`review_status: "reviewed"` is your assertion that the claim was checked against its cited source;
+the importer does not verify that assertion or extract claims from an unstructured webpage or
+paper.
 
 Research reports generate up to three observed-versus-predicted SVG scatter plots from the final
 holdout, with the equality line shown for reference. Candidate coefficients are not refit on the
