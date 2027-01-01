@@ -591,8 +591,10 @@ class NasaExoplanetArchive:
             "limitations": [
                 "Catalogued parameters are not raw observations; uncertainties are not used by this engine.",
                 "The single-system mass approximation neglects the planet mass.",
+                "Semi-major axes may be derived from period and stellar mass using Kepler's law; this catalog cannot independently validate that relationship.",
                 "Archive catalog updates can change row counts and fit results.",
             ],
+            "independent_validation": False,
         }
 
 
@@ -912,6 +914,23 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     hypotheses = [_hypothesis_dict(e, accept_err) for e in result.entries]
     for i, h in enumerate(hypotheses):
         h["validation"]["strategy"] = result.bundle.validation_strategy
+        h["validation"]["data_independence"] = (
+            "not independent: catalog parameters may be derived from the relationship"
+            if nasa_data else
+            "not established beyond the internal holdout split"
+        )
+        if nasa_data:
+            if h["classification"] == "rediscovered_relationship":
+                h["classification"] = "known_relationship"
+            elif h["classification"] == "supported_candidate":
+                h["classification"] = "promising_hypothesis"
+            h["confidence"] = {
+                "level": "low",
+                "basis": "Catalog parameters may be mathematically derived from the tested relationship.",
+            }
+            h["limitations"].append(
+                "NASA catalog consistency is not independent experimental validation; semi-major-axis values may use Kepler's law."
+            )
         h["competing_explanations"] = [
             other.rel.text() for j, other in enumerate(result.entries)
             if j != i and other.rel.lhs_var() == result.entries[i].rel.lhs_var()
@@ -959,6 +978,21 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                 "Literature review beyond the bundled equation catalog.",
             ],
         }
+    elif known_matches and nasa_data:
+        gap = {
+            "status": "known_relation_consistency_only",
+            "summary": "Catalog parameters are consistent with a locally known relationship, but this source may derive semi-major axis from period and stellar mass; independent validation is not established.",
+            "known": [r["title"] for r in references],
+            "unexplained": [], "evidence": [h["relation"] for h in known_matches],
+            "why_it_matters": None,
+            "confidence": {
+                "level": "low",
+                "basis": "Catalog parameter consistency can be circular and is not an independent experiment.",
+            },
+            "missing_evidence": [
+                "Raw orbital observations with independently determined period, semi-major axis, and stellar mass.",
+            ],
+        }
     elif known_matches:
         gap = {
             "status": "no_gap_identified_in_available_evidence",
@@ -998,6 +1032,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "status": "completed" if hypotheses else "no_candidates",
             "strategy": result.bundle.validation_strategy,
             "final_holdout_used_for_selection": False,
+            "independent_dataset_validation": (
+                False if nasa_data else "not established from dataset metadata"
+            ),
             "acceptance_error_threshold": accept_err,
             "rows": int(result.bundle.full.n),
             "experiments": int(result.bundle.full.n_exp),

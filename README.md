@@ -144,6 +144,9 @@ recorded and do not become evidence. For local data, pass `--dataset data.csv` a
 `--units units.json` (a JSON map from column name to unit, e.g.
 `{"F":"N","m":"kg","a":"m/s^2"}`). Catalog matching is enabled only for documented variable
 names and matching declared units; otherwise the catalog is context, not a match oracle.
+The exoplanet catalog is only a consistency check: semi-major-axis values may themselves be
+derived from period and stellar mass using Kepler's law, so this source cannot independently
+validate a Kepler relationship.
 
 Each investigation records its configuration, dataset digest and provenance, sourced background,
 candidate classifications, train/validation/final-holdout metrics, limitations, and proposed

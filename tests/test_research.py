@@ -203,7 +203,8 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(report["dataset"]["provenance"]["source"],
                          "controlled test fixture (not NASA data)")
         self.assertEqual(report["dataset"]["snapshot"]["units"], {})
-        self.assertTrue(any(h["classification"] == "rediscovered_relationship"
+        self.assertFalse(report["validation"]["independent_dataset_validation"])
+        self.assertTrue(any(h["classification"] == "known_relationship"
                             for h in report["hypotheses"]))
         for setting in report["experiment_plan"].get("settings", []):
             self.assertFalse(setting["measurement_performed"])

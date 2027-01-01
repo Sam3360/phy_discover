@@ -21,6 +21,8 @@
 - Optional network retrieval is source-attributed; failures are reported rather than converted to
   scientific results.
 - NASA catalog asymmetric uncertainty columns are retained in provenance but are not used in fitting.
+- A Kepler match from that catalog is classified as a known-law consistency result, never as an
+  independent rediscovery, because semi-major-axis catalog values may be computed from the same law.
 - A simulated Newton-law fixture and a mocked-source Kepler fixture exercise unit matching,
   held-out validation, persistence, classifications, and clearly unperformed experiment proposals.
 - The test suite contains 18 passing regressions on Python 3.12.3 with NumPy 2.6.0.
