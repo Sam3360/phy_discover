@@ -417,7 +417,12 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(
             second["reproducibility"]["input_configuration"]["outputs"], ["F"]
         )
+        self.assertEqual(
+            second["reproducibility"]["input_configuration"]["memory_path"],
+            first["reproducibility"]["input_configuration"]["memory_path"],
+        )
         self.assertEqual(second["dataset"]["provenance"]["external_provenance"], provenance)
+        self.assertFalse(second["research_memory"]["updated"])
         self.assertEqual(second["hypotheses"][0]["classification"], "known_relationship")
         self.assertEqual(
             second["validation"]["catalog_model_comparisons"][0]
@@ -450,10 +455,11 @@ class IntegratedResearchTests(unittest.TestCase):
         data = {"Y": y, "X": x, "Z": z}
 
         with tempfile.TemporaryDirectory() as directory:
+            baseline_db = Path(directory) / "baseline.sqlite3"
+            dependent_db = Path(directory) / "dependent.sqlite3"
             baseline = run_investigation(
                 "Check a synthetic response relation.", field="general",
-                dataset=data, outputs=["Y"],
-                database=Path(directory) / "baseline.sqlite3",
+                dataset=data, outputs=["Y"], database=baseline_db,
             )
             dependent = run_investigation(
                 "Check a synthetic response relation.", field="general",
@@ -462,8 +468,11 @@ class IntegratedResearchTests(unittest.TestCase):
                     "independent_validation": False,
                     "independence_reason": "the response was derived from the input variables",
                 },
-                database=Path(directory) / "dependent.sqlite3",
+                database=dependent_db,
             )
+            continued = continue_investigation(baseline["id"], database=baseline_db)
+            self.assertTrue(Path(baseline["research_memory"]["path"]).exists())
+            self.assertFalse(Path(dependent["research_memory"]["path"]).exists())
 
         baseline_hypothesis = next(
             item for item in baseline["hypotheses"] if item["relation"] == "Y = 2*X + 3*Z"
@@ -475,6 +484,10 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(dependent_hypothesis["classification"], "promising_hypothesis")
         self.assertEqual(dependent_hypothesis["confidence"]["level"], "low")
         self.assertEqual(dependent["experiment_plan"]["status"], "blocked")
+        self.assertFalse(dependent["research_memory"]["updated"])
+        self.assertEqual(
+            continued["research_memory"]["path"], baseline["research_memory"]["path"]
+        )
 
     def test_continuation_rejects_a_modified_original_file(self):
         rng = np.random.default_rng(2160)

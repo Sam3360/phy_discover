@@ -169,6 +169,11 @@ and `research export` work offline. Proposed settings are explicitly not measure
 `research continue RUN_ID` resumes from a saved bounded input snapshot when available; local
 file inputs are reused only if their recorded byte digest still matches. Otherwise, supply a new
 dataset or source explicitly. Continued runs are linked to their parent in research history.
+Unless `--memory` is supplied, the formula engine keeps a field-specific memory JSON file beside
+the research database and reuses it on continuation; `--memory` overrides that path. Runs marked
+non-independent do not write candidate laws into this memory, preventing derived-data fits from
+polluting later investigations. An in-memory SQLite database does not create an automatic memory
+file.
 When no data can be obtained, the result is **inconclusive** and names the missing evidence;
 it does not report a research gap or fabricate findings.
 

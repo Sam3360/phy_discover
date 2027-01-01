@@ -11,6 +11,9 @@
 - Connected the existing formula-discovery engine to a reproducible investigation workflow with
   saved datasets/snapshots, source digests, held-out validation, persistent history, and Markdown
   and JSON exports.
+- Connected its persistent law/falsification memory to research runs by default, with a
+  field-specific local JSON file beside the investigation database; continuation reuses the saved
+  memory path, and explicitly dependent data cannot write candidate laws into that memory.
 - Added direct held-out checks of compatible catalog equations, cautious model-mismatch questions,
   training-split-only unadjusted residual-association leads for omitted variables, local
   known-equation matching, and specific follow-up questions that name screened variables without
@@ -34,8 +37,8 @@
 - The full test suite passes: 30 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
-  research persistence, and competing-model setting ranking. These are implementation tests, not
-  experimental evidence.
+  research persistence, provenance-aware memory reuse/commit safeguards, and competing-model
+  setting ranking. These are implementation tests, not experimental evidence.
 - The NASA client and Kepler path are tested using mocked data only. Catalog-parameter agreement
   is explicitly not called independent validation because semi-major-axis entries may be derived
   from the tested relationship.
@@ -66,7 +69,7 @@
   `known_relation_consistency_only`: invariant mass was calculated from the same four-momentum
   inputs, so this is not independent validation. A fitted alternative had 1.573% held-out relative
   error but was only `promising_hypothesis`, not accepted as a discovery. Experiment design is
-  blocked for this non-independent dataset.
+  blocked and discovery memory is not updated for this non-independent dataset.
 - The mirror does not identify a specific CERN record. File partitions are not independent
   experiments; no background fit, detector-systematic analysis, or significance claim was
   performed. The demonstration is not presented as new physics or as completion of the

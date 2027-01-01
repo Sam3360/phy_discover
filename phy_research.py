@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -669,6 +670,15 @@ def _file_set_digest(paths):
     return digest.hexdigest()
 
 
+def _default_memory_path(database, field):
+    database = os.fspath(database)
+    if database == ":memory:":
+        return None
+    path = Path(database).expanduser()
+    slug = re.sub(r"[^a-z0-9]+", "-", str(field).casefold()).strip("-") or "general"
+    return str(path.with_name(f"{path.stem}.{slug}.memory.json").absolute())
+
+
 def _dataset_digest(result, original_input=None):
     if isinstance(original_input, (str, os.PathLike)):
         paths = [original_input]
@@ -1037,6 +1047,12 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     if ("independence_reason" in dataset_provenance
             and not isinstance(dataset_provenance["independence_reason"], str)):
         raise ValueError("dataset_provenance.independence_reason must be a string")
+    if memory is None:
+        memory = _default_memory_path(database, field)
+    memory_path = (
+        memory.path if isinstance(memory, engine.Memory)
+        else os.fspath(memory) if memory is not None else None
+    )
     def notify(stage, detail):
         if progress is not None:
             progress(stage, detail)
@@ -1117,7 +1133,13 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "reproducibility": {"seed": seed, "accept_err": accept_err,
                                 "input_configuration": {"question": question, "field": field,
                                                         "units": units, "outputs": outputs,
-                                                        "dataset_provenance": dataset_provenance}},
+                                                        "dataset_provenance": dataset_provenance,
+                                                        "memory_path": memory_path}},
+            "research_memory": {
+                "path": memory_path,
+                "updated": False,
+                "reason": "No empirical dataset was available.",
+            },
             "limitations": ["No data were analyzed; no research gap or physical finding is asserted."],
         }
         report = _json_safe(report)
@@ -1176,7 +1198,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     result = engine.discover(
         engine_data, outputs=engine_outputs, dims=dims, base_dims=base_dims, known=known,
         seed=seed, verbose=False, priors=False, memory=memory, name=question[:80],
-        domain=field, commit=True, accept_err=accept_err,
+        domain=field, commit=not non_independent_data, accept_err=accept_err,
     )
     digest, digest_scope = _dataset_digest(result, dataset)
     data_variables = set(result.bundle.variables)
@@ -1532,7 +1554,19 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "validation_strategy": result.bundle.validation_strategy,
             "input_configuration": {"question": question, "field": field, "source": source,
                                     "units": units, "outputs": outputs,
-                                    "dataset_provenance": dataset_provenance},
+                                    "dataset_provenance": dataset_provenance,
+                                    "memory_path": memory_path},
+        },
+        "research_memory": {
+            "path": memory_path,
+            "updated": bool(memory is not None and not non_independent_data),
+            "reason": (
+                "Findings from explicitly non-independent evidence are not committed to discovery memory."
+                if non_independent_data else
+                "Validated discoveries and falsifications are persisted by the formula engine."
+                if memory is not None else
+                "No persistent memory was configured."
+            ),
         },
         "limitations": [
             "Catalog claims are curated pointers; source pages and all scientific assumptions should be reviewed before use.",
@@ -1587,6 +1621,8 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
 
     configuration = previous.get("reproducibility", {})
     validation = previous.get("validation", {})
+    if memory is None:
+        memory = configuration.get("input_configuration", {}).get("memory_path")
     if outputs is None:
         outputs = configuration.get("input_configuration", {}).get("outputs")
     if (dataset_provenance is None and reuse_previous and inherited
@@ -1690,6 +1726,14 @@ def render_markdown(report):
         )
     lines += ["", "## Limitations", ""]
     lines += [f"- {limitation}" for limitation in report.get("limitations", [])]
+    research_memory = report.get("research_memory", {})
+    lines += ["", "## Persistent research memory", ""]
+    lines.append(
+        f"- Storage: `{research_memory.get('path') or 'no persistent file'}`"
+    )
+    lines.append(f"- Updated: `{str(bool(research_memory.get('updated'))).lower()}`")
+    if research_memory.get("reason"):
+        lines.append(f"- {research_memory['reason']}")
     lines += ["", "## Reproducibility", "",
               "```json", json.dumps(report.get("reproducibility", {}), indent=2), "```", ""]
     return "\n".join(lines)

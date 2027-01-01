@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 phy_research.sqlite3
+phy_research.*.memory.json
 phy_memory.json
 phy_report.md
 phy_report.json
