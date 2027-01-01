@@ -215,6 +215,40 @@ Downloaded datasets are cached with a hash-verified content file, and the summar
 decisions, rejection reasons, and provider errors. Follow-ups exclude the parent provider dataset
 key, URL, and content digest, so the same dataset is not reused as new evidence.
 
+### Question-driven research projects
+
+The project workflow adds a persistent task graph to the existing investigation system:
+
+```bash
+phy-discover research question \
+  --question "Investigate the relationship between river discharge and gage height" \
+  --field "fluid mechanics" --discover --out-dir research/
+
+phy-discover research question --resume PROJECT_ID \
+  --max-cycles 5 --runtime-seconds 300 --out-dir research/
+
+phy-discover research project list --db phy_research.sqlite3
+phy-discover research project show PROJECT_ID --format json --out project.json
+phy-discover research project resume PROJECT_ID --max-cycles 5
+```
+
+Projects are stored in SQLite and contain a structured question analysis, four typed task
+families (`research`, `computational`, `simulation`, and `experimental`), dependency edges,
+completion assertions, attempts, outcomes, sources, evidence, and conclusion status. The
+autonomous loop is bounded by cycles and runtime, recovers interrupted tasks, blocks dependent
+tasks when evidence fails, and writes versioned Markdown and JSON reports.
+
+The research task searches local sourced knowledge and optional arXiv metadata. arXiv metadata
+is recorded as unreviewed metadata only, not a reviewed scientific conclusion. The
+computational task reuses the existing dataset registry and discovery engine. The simulation
+task labels generated evidence explicitly and never converts it to experimental evidence. The
+experimental task produces a proposed measurement plan and records independence gaps; it does
+not claim to have performed an experiment.
+
+Project reports distinguish candidate equations, catalogue/observed data, simulations,
+proposed experiments, independent evidence, limitations, and the next useful investigation.
+An inconclusive project or blocked task is a valid result.
+
 ### Dataset discovery
 
 The `datasets` commands implement a pluggable dataset discovery layer in `phy_datasets.py`.
