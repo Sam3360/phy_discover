@@ -1,10 +1,12 @@
 import contextlib
 import csv
+import hashlib
 import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -18,6 +20,7 @@ from phy_project import (
     validate_project_hypotheses,
 )
 from phy_research import ResearchRepository, main
+from phy_datasets import DatasetPayload
 
 
 class ResearchProjectTests(unittest.TestCase):
@@ -130,6 +133,192 @@ class ResearchProjectTests(unittest.TestCase):
             )
             self.assertEqual(resumed.project_id, project.project_id)
             self.assertTrue(repo.get_project(project.project_id).history)
+
+    def test_computation_schedules_resumable_fixed_prediction_falsification(self):
+        class FakeRegistry:
+            def __init__(self, payloads, candidates):
+                self.payloads = payloads
+                self.candidates = candidates
+
+            def search(self, query, providers=None, limit=None, require_variables=True):
+                return {
+                    "query": {"question": query.question},
+                    "candidates": [
+                        {
+                            "candidate": candidate,
+                            "assessment": {"decision": "accepted", "score": 1.0},
+                        }
+                        for candidate in self.candidates
+                    ],
+                    "errors": [],
+                }
+
+            def fetch(self, candidate, cache_dir=None):
+                return self.payloads[candidate["dataset_id"]]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = str(root / "project.sqlite3")
+            x_development = np.linspace(1.0, 40.0, 80)
+            development = {"x": x_development, "y": 2.0 * x_development}
+            x_validation = np.linspace(100.0, 139.0, 80)
+            project = create_research_project(
+                "How does x relate to y?", database=db
+            )
+            candidates = []
+            payloads = {}
+            for dataset_id, url, validation_data, raw in (
+                (
+                    "development-fixture",
+                    "https://example.test/development.csv",
+                    development,
+                    b"deterministic development observations",
+                ),
+                (
+                    "overlapping-validation-fixture",
+                    "https://example.test/overlap.csv",
+                    development,
+                    b"same observations, distinct bytes",
+                ),
+                (
+                    "distinct-validation-fixture",
+                    "https://example.test/validation.csv",
+                    {"x": x_validation, "y": 3.0 * x_validation},
+                    b"distinct deterministic validation fixture",
+                ),
+            ):
+                candidate = {
+                    "provider_id": "test-provider",
+                    "dataset_id": dataset_id,
+                    "title": "Synthetic validation test fixture",
+                    "description": "Software test fixture only.",
+                    "url": url,
+                    "license": "test-only",
+                    "attribution": "test fixture",
+                    "variables": {"x": {"unit": "m"}, "y": {"unit": "m"}},
+                    "measurement_type": "simulated",
+                    "keywords": ["x", "y"],
+                    "metadata": {},
+                }
+                candidates.append(candidate)
+                payloads[dataset_id] = DatasetPayload(
+                    dataset=validation_data,
+                    units={"x": "m", "y": "m"},
+                    content_sha256=hashlib.sha256(raw).hexdigest(),
+                    retrieved_at="2027-01-01T00:00:00+00:00",
+                    url=url,
+                    raw_bytes=raw,
+                    data_kind="simulated",
+                    license="test-only",
+                    attribution="test fixture",
+                )
+            # The first budget ends immediately after computation. The newly
+            # scheduled validation task must survive and use the persisted model
+            # result when resumed under a fresh invocation budget.
+            with patch(
+                "phy_project.default_registry",
+                return_value=FakeRegistry(payloads, candidates),
+            ):
+                project = run_research_project(
+                    project.project_id,
+                    max_cycles=3,
+                    runtime_seconds=60,
+                    discover=True,
+                    literature=False,
+                    database=db,
+                    seed=17,
+                )
+            validation = next(
+                (task for task in project.tasks if task.task_type == "validation"),
+                None,
+            )
+            self.assertIsNotNone(validation)
+            self.assertEqual(validation.status, "queued")
+            computation = next(task for task in project.tasks if task.task_type == "computational")
+            self.assertIn(computation.task_id, validation.dependencies)
+            self.assertTrue(computation.result["hypotheses"])
+            self.assertEqual(
+                computation.result["provider"]["selected_candidate"]["candidate"]["dataset_id"],
+                "development-fixture",
+            )
+
+            with patch(
+                "phy_project.default_registry",
+                return_value=FakeRegistry(payloads, candidates),
+            ):
+                resumed = run_research_project(
+                    project.project_id,
+                    max_cycles=1,
+                    runtime_seconds=60,
+                    discover=True,
+                    literature=False,
+                    database=db,
+                    seed=17,
+                    resume=True,
+                )
+            validation = next(
+                task for task in resumed.tasks if task.task_type == "validation"
+            )
+            self.assertEqual(validation.status, "completed")
+            self.assertTrue(validation.result["validation_run_id"])
+            self.assertGreater(validation.result["outcomes"]["contradicting"], 0)
+            self.assertEqual(
+                validation.result["dataset"]["dataset_id"],
+                "distinct-validation-fixture",
+                validation.result["dataset_search"],
+            )
+            self.assertEqual(
+                [
+                    item["dataset_id"]
+                    for item in validation.result["dataset_search"]["rejected"]
+                ],
+                ["development-fixture", "overlapping-validation-fixture"],
+            )
+            validation_evidence = [
+                item for item in resumed.evidence
+                if item.get("role") == "heldout_validation"
+            ]
+            self.assertTrue(validation_evidence)
+            self.assertTrue(all(
+                item["independence_assessment"]["status"] != "independent"
+                for item in validation_evidence
+            ))
+            self.assertEqual(
+                len([task for task in resumed.tasks if task.task_type == "validation"]),
+                1,
+            )
+
+    def test_validation_without_discovery_is_explicitly_inconclusive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory) / "project.sqlite3")
+            x = np.linspace(1.0, 40.0, 80)
+            project = create_research_project("How does x relate to y?", database=db)
+            project = run_research_project(
+                project.project_id,
+                max_cycles=4,
+                runtime_seconds=60,
+                discover=False,
+                literature=False,
+                database=db,
+                dataset={"x": x, "y": 2.0 * x},
+                units={"x": "m", "y": "m"},
+                dataset_provenance={
+                    "data_kind": "simulated",
+                    "source": "deterministic software fixture",
+                },
+                outputs=["y"],
+                seed=19,
+            )
+            validation = next(
+                task for task in project.tasks if task.task_type == "validation"
+            )
+            self.assertEqual(validation.status, "inconclusive")
+            self.assertEqual(validation.result["dataset_search"]["status"], "disabled")
+            self.assertIn("no independent evidence", validation.result["no_validation_reason"])
+            self.assertFalse(any(
+                item.get("role") == "heldout_validation"
+                for item in project.evidence
+            ))
 
     def test_reports_are_versioned_and_deterministically_rendered(self):
         with tempfile.TemporaryDirectory() as directory:
