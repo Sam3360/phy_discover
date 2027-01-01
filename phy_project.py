@@ -29,6 +29,7 @@ from phy_research import (
     RuntimeBudgetExhausted,
     run_investigation,
 )
+from phy_literature import search_literature
 
 
 TASK_TYPES = ("research", "computational", "simulation", "experimental")
@@ -201,11 +202,57 @@ def analyse_question(question: str, field: str = "general") -> dict:
     subquestions.append("What independent evidence would distinguish competing explanations?")
     subquestions = subquestions[:4]
 
+    measurable_variables = [
+        {
+            "name": name,
+            "symbol": details["symbol"],
+            "unit": details["unit"],
+            "status": "identified" if details["unit"] != "unknown" else "named_but_unquantified",
+        }
+        for name, details in quantities.items()
+    ]
+    objectives = [
+        f"Identify established physics predictions relevant to {text}",
+        "Find directly measurable variables and independent datasets.",
+        "Compare testable competing hypotheses under the stated conditions.",
+        "Record contradictory evidence and identify whether the available data can distinguish models.",
+    ]
+    evidence_requirements = [
+        {
+            "objective": objectives[0],
+            "support": "Source-matched equations or reviewed findings.",
+            "contradiction": "A reproducible conflict or an uncited/unsupported assumption.",
+        },
+        {
+            "objective": objectives[1],
+            "support": "Unit-compatible observations with provenance and coverage.",
+            "contradiction": "Only catalogue, simulated, reused, or otherwise non-independent data.",
+        },
+        {
+            "objective": objectives[2],
+            "support": "Held-out observations that distinguish model predictions.",
+            "contradiction": "Equal or unavailable predictions, or failed fixed-equation screens.",
+        },
+    ]
+    if ambiguities:
+        feasibility = {
+            "status": "partially_testable" if quantities else "clarification_needed",
+            "reason": "The question identifies a partial test program but unresolved assumptions or quantities remain.",
+            "required_clarifications": ambiguities,
+        }
+    else:
+        feasibility = {
+            "status": "testable",
+            "reason": "The question contains named quantities and a sufficiently explicit comparison.",
+            "required_clarifications": [],
+        }
+
     return {
         "original_question": text,
         "field": field_name,
         "concepts": concepts,
         "physical_quantities": quantities,
+        "measurable_variables": measurable_variables,
         "candidate_independent_variables": independent,
         "candidate_dependent_variables": dependent,
         "conditions_and_assumptions": ["Only the question text is available; no physical assumptions were added."],
@@ -213,6 +260,9 @@ def analyse_question(question: str, field: str = "general") -> dict:
         "unknown_information": unknown,
         "ambiguities": ambiguities,
         "testable_subquestions": subquestions,
+        "research_objectives": objectives,
+        "evidence_requirements": evidence_requirements,
+        "feasibility": feasibility,
         "potential_investigation_approaches": [
             "Search existing knowledge and literature metadata.",
             "Search registered dataset providers for directly relevant measurements.",
@@ -447,13 +497,15 @@ class ResearchProjectRepository:
 
     def _create_default_tasks(self, project: ResearchProject):
         now = _utc_now()
+        feasibility = project.analysis.get("feasibility", {})
+        clarification_needed = feasibility.get("status") == "clarification_needed"
         specs = [
             ("research", "Research established knowledge",
              "Search local sourced knowledge and literature metadata for the question.",
              10, []),
             ("experimental", "Identify measurements and validation gaps",
              "Define required measurements, conditions, uncertainty targets and independent evidence.",
-             30, []),
+             20 if not clarification_needed else 15, []),
             ("computational", "Test competing mathematical hypotheses",
              "Discover and compare supported model families only after evidence is available.",
              40, ["research"]),
@@ -987,8 +1039,10 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
 
     if literature:
         try:
-            metadata = ArxivSearch().search(arxiv_query or project.question, max_results=5)
-            retrieved_at = _utc_now()
+            metadata = search_literature(
+                arxiv_query or project.question,
+                max_results=5,
+            )
             for paper in metadata.get("papers", []):
                 url = paper.get("url")
                 if url and url not in seen_urls:
@@ -996,16 +1050,24 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
                     sources.append({
                         "title": paper.get("title"),
                         "url": url,
-                        "retrieval_time": retrieved_at,
-                        "review_status": "unreviewed",
-                        "scientific_content_reviewed": False,
-                        "content_type": "arxiv_metadata_only",
-                        "limitations": ["Metadata and abstract retrieval is not a scientific paper review."],
+                        "retrieval_time": paper.get("retrieval_time"),
+                        "review_status": paper.get("review_status", "unreviewed"),
+                        "scientific_content_reviewed": paper.get(
+                            "scientific_content_reviewed", False
+                        ),
+                        "content_type": "literature_metadata_only",
+                        "provider": paper.get("source"),
+                        "identifiers": paper.get("identifiers", {}),
+                        "abstract_available": bool(paper.get("abstract")),
+                        "limitations": [
+                            "Metadata and abstract retrieval is not a scientific paper review.",
+                        ],
                     })
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             pass
 
     knowledge_complete = True
+    literature_metadata = metadata if literature and "metadata" in locals() else None
     return {
         "knowledge_search_complete": knowledge_complete,
         "sources_recorded": bool(sources),
@@ -1020,6 +1082,7 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
         "local_concept_count": len(concepts),
         "sources": sources,
         "literature_metadata_attempted": bool(literature),
+        "literature_metadata": literature_metadata,
         "coverage_limitations": [
             "Local knowledge and arXiv metadata searches are not a complete literature review.",
         ],
@@ -2034,6 +2097,10 @@ def render_project_markdown(project: ResearchProject) -> str:
         "- Dependent variable candidates: " + (
             ", ".join(project.analysis.get("candidate_dependent_variables", [])) or "none identified"
         ),
+        "- Feasibility: " + json.dumps(
+            _json_safe(project.analysis.get("feasibility", {})),
+            sort_keys=True,
+        ),
         "- Known information:",
     ]
     lines.extend([f"  - {item}" for item in project.known_information] or ["  - none recorded"])
@@ -2045,6 +2112,17 @@ def render_project_markdown(project: ResearchProject) -> str:
     lines.extend([f"  - {item}" for item in project.ambiguities] or ["  - none recorded"])
     lines += ["- Decomposed subquestions:"]
     lines.extend([f"  - {item}" for item in project.subquestions])
+    lines += ["- Research objectives:"]
+    lines.extend([
+        f"  - {item}"
+        for item in project.analysis.get("research_objectives", [])
+    ] or ["  - none recorded"])
+    lines += ["- Evidence requirements:"]
+    for requirement in project.analysis.get("evidence_requirements", []):
+        lines.append(
+            f"  - {requirement['objective']} "
+            f"(support: {requirement['support']}; contradiction: {requirement['contradiction']})"
+        )
     lines += ["", "## Task graph"]
     for task in project.tasks:
         dependencies = ", ".join(
@@ -2083,8 +2161,13 @@ def render_project_markdown(project: ResearchProject) -> str:
                 f"- {source.get('title', 'Untitled source')} — {source.get('url', 'no URL')}; "
                 f"review status: {source.get('review_status', 'unknown')}"
             )
-            if source.get("content_type") == "arxiv_metadata_only":
-                lines.append("  - arXiv metadata only; the paper was not reviewed.")
+            if source.get("content_type") in (
+                "arxiv_metadata_only",
+                "literature_metadata_only",
+            ):
+                lines.append(
+                    "  - Literature metadata only; the paper and its claims were not reviewed."
+                )
     else:
         lines.append("- No sourced knowledge or literature metadata was recorded.")
 

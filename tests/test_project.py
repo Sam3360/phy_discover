@@ -32,6 +32,9 @@ class ResearchProjectTests(unittest.TestCase):
         self.assertTrue(analysis["ambiguities"])
         self.assertTrue(analysis["testable_subquestions"])
         self.assertNotIn("N", str(analysis["physical_quantities"]))
+        self.assertIn("research_objectives", analysis)
+        self.assertIn("evidence_requirements", analysis)
+        self.assertIn("feasibility", analysis)
 
     def test_project_persists_and_resumes_task_results(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -397,6 +400,30 @@ class ResearchProjectTests(unittest.TestCase):
             self.assertEqual(len(reports), 1)
             payload = json.loads(reports[0].read_text(encoding="utf-8"))
             self.assertEqual(payload["schema"], "phy-discover-research-project/v1")
+
+    def test_project_question_cli_can_disable_literature(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = str(root / "project.sqlite3")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main([
+                    "research", "project", "question",
+                    "--question", "How does voltage relate to current?",
+                    "--field", "electromagnetism",
+                    "--no-discover",
+                    "--no-literature",
+                    "--max-cycles", "2",
+                    "--runtime-seconds", "30",
+                    "--db", db,
+                    "--out-dir", str(root / "reports"),
+                ])
+            self.assertIn(code, (0, 2))
+            projects = ResearchProjectRepository(db).list_projects(limit=1)
+            self.assertEqual(len(projects), 1)
+            project = ResearchProjectRepository(db).get_project(projects[0]["project_id"])
+            research = next(task for task in project.tasks if task.task_type == "research")
+            self.assertEqual(research.status, "completed")
+            self.assertFalse(research.result["literature_metadata_attempted"])
 
     def test_cli_question_accepts_a_local_dataset_file(self):
         with tempfile.TemporaryDirectory() as directory:
