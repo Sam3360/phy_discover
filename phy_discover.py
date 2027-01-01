@@ -545,12 +545,26 @@ class DataBundle:
         self.outputs = list(outputs or [])
         rng = np.random.default_rng(cfg.seed)
         parts = {"train": [], "val": [], "test": []}
-        for e, ex in enumerate(experiments):
-            perm = rng.permutation(ex.n)
-            a = int(cfg.split[0] * ex.n)
-            b = a + int(cfg.split[1] * ex.n)
-            for nm, idx in zip(("train", "val", "test"), (perm[:a], perm[a:b], perm[b:])):
-                parts[nm].append((e, ex, idx))
+        if len(experiments) >= 3:
+            test_exp = int(rng.integers(len(experiments)))
+            dev_fraction = cfg.split[0] / (cfg.split[0] + cfg.split[1])
+            for e, ex in enumerate(experiments):
+                if e == test_exp:
+                    parts["test"].append((e, ex, np.arange(ex.n)))
+                    continue
+                perm = rng.permutation(ex.n)
+                a = int(dev_fraction * ex.n)
+                parts["train"].append((e, ex, perm[:a]))
+                parts["val"].append((e, ex, perm[a:]))
+            self.validation_strategy = "held-out experiment"
+        else:
+            for e, ex in enumerate(experiments):
+                perm = rng.permutation(ex.n)
+                a = int(cfg.split[0] * ex.n)
+                b = a + int(cfg.split[1] * ex.n)
+                for nm, idx in zip(("train", "val", "test"), (perm[:a], perm[a:b], perm[b:])):
+                    parts[nm].append((e, ex, idx))
+            self.validation_strategy = "held-out rows within each experiment"
         self.train, self.val, self.test = (self._stack(parts[k]) for k in ("train", "val", "test"))
         self.full = self._stack([(e, ex, np.arange(ex.n)) for e, ex in enumerate(experiments)])
 
@@ -570,16 +584,19 @@ def load_csv(paths, cfg):
 
 def analyze(bundle, cfg):
     info = {}
-    say(cfg, "\n[DATA ANALYZER]")
+    say(cfg, "\n[DATA ANALYZER] search eligibility from training data; ranges show all observations")
     say(cfg, f"  {'var':8s} {'min':>11s} {'max':>11s} {'decades':>8s}  flags")
     for v in bundle.variables:
         a = bundle.full.cols[v]
-        pos = bool(np.all(a > 0))
+        fit = bundle.train.cols[v]
+        pos = bool(np.all(fit > 0))
         within = False
-        for e in range(bundle.full.n_exp):
-            s = a[bundle.full.exp_id == e]
+        for e in range(bundle.train.n_exp):
+            s = fit[bundle.train.exp_id == e]
+            if not s.size:
+                continue
             within |= (np.std(np.log(s)) > 1e-3) if pos else (np.std(s) > 1e-9)
-        between = (np.std(np.log(a)) > 1e-3) if pos else (np.std(a) > 1e-9)
+        between = (np.std(np.log(fit)) > 1e-3) if pos else (np.std(fit) > 1e-9)
         varying = bool(within or between)      # a value set once per experiment still varies
         span = math.log10(a.max() / a.min()) if pos else float("nan")
         info[v] = dict(positive=pos, varying=varying, between_only=bool(between and not within))
@@ -605,7 +622,24 @@ def evaluate_relation(rel, bundle):
     st = {k: median_err(rel, getattr(bundle, k)) for k in ("train", "val", "test")}
     full = bundle.full
     ex = [median_err(rel, full.take(np.where(full.exp_id == e)[0])) for e in range(full.n_exp)]
-    st["per_exp"], st["max_exp"] = ex, max(ex)
+    with np.errstate(all="ignore"):
+        residual = np.asarray(rel.residual(full.cols), float)
+    finite = residual[np.isfinite(residual)]
+    if finite.size:
+        center = float(np.median(finite))
+        scale = max(mad_sigma(finite), 1e-6)
+        outliers = int(np.sum(np.abs(finite - center) > bundle.cfg.trim_k * scale))
+    else:
+        outliers = 0
+    validation = []
+    for e in range(bundle.val.n_exp):
+        idx = np.where(bundle.val.exp_id == e)[0]
+        if idx.size:
+            validation.append(median_err(rel, bundle.val.take(idx)))
+    st["per_exp"] = ex
+    st["validation_per_exp"] = validation
+    st["max_exp"] = max(validation, default=float("inf"))
+    st["residual_outliers"] = outliers
     return st
 
 
@@ -965,7 +999,7 @@ class ImplicitFinder:
         ok = np.isfinite(L) & (np.abs(L) > 1e-12)
         if lhs.exps and ok.any():     # relative-error weights blow up where lhs crosses 0
             ok &= np.abs(L) > 0.02 * np.median(np.abs(L[ok]))
-        if ok.sum() < 50:
+        if ok.sum() < max(12, 3 * self.kmax):
             return None
         lv = lhs.vars()
         cols = [j for j, f in enumerate(self.feats)
@@ -1515,10 +1549,12 @@ class Archive:
 # =============================================================================
 def score_entry(e, bundle):
     st = e.stats
-    acc = 1 / (1 + (st["test"] / 0.01) ** 2)
+    acc = 1 / (1 + (st["val"] / 0.01) ** 2)
     simp = math.exp(-e.rel.complexity() / 16)
-    gap = 1 / (1 + (max(0, st["test"] - st["train"]) / 0.01) ** 2)
-    gen = (1 / (1 + (st["max_exp"] / 0.02) ** 2)) * gap * (1.0 if bundle.full.n_exp > 1 else 0.75)
+    gap = 1 / (1 + (max(0, st["val"] - st["train"]) / 0.01) ** 2)
+    n_validation_experiments = len(np.unique(bundle.val.exp_id))
+    gen = (1 / (1 + (st["max_exp"] / 0.02) ** 2)) * gap * \
+        (1.0 if n_validation_experiments > 1 else 0.75)
     rob = 1 / (1 + (e.spread / 0.01) ** 2)
     nov = {"NOVEL": 1.0, "DERIVED": 0.4, "KNOWN": 0.15, "REDUNDANT": 0.0}[e.cls]
     w = dict(acc=0.30, simp=0.20, gen=0.20, rob=0.15, nov=0.15)
@@ -1959,14 +1995,18 @@ class Discoverer:
             MEM_CONSTS[:] = mem.confirmed_constants()
             for rec, rel in mem.recall(b.variables):
                 st = evaluate_relation(rel, b)
-                ok = accept(st, cfg)
+                dev_ok = accept(st, cfg)
+                holdout_ok = st["test"] <= cfg.accept_err
+                ok = dev_ok and holdout_ok
                 jac = len(set(rec["context"]) & set(b.variables)) / max(1, len(set(rec["context"]) | set(b.variables)))
                 self.pending.append((rec["id"], ok, jac))
-                if not ok:
+                if not dev_ok:
                     continue
                 e = Entry(rel, "memory", st, rec.get("spread", 0.0),
                           [f"remembered law (confirmed {rec['confirmed']}x, first seen {rec['first_seen'][:10]})"], [])
                 e.memory_id = rec["id"]
+                if not holdout_ok:
+                    e.warn.append("remembered relationship does not meet the final holdout threshold")
                 self.archive.add_recalled(e)
                 self.recalled_n += 1
                 if rel.is_explicit():
@@ -2141,9 +2181,10 @@ class Discoverer:
         for e in self.archive.entries:
             if e.cls == "DEFINITION":
                 continue
-            if e.cls in ("NOVEL", "KNOWN") and not e.recalled:
+            passed_holdout = e.stats["test"] <= self.cfg.accept_err
+            if e.cls in ("NOVEL", "KNOWN") and not e.recalled and passed_holdout:
                 mem.remember_law(e, b.variables, ranges, self.name or "data")
-            if e.cls in ("NOVEL", "KNOWN", "DERIVED"):
+            if passed_holdout and e.cls in ("NOVEL", "KNOWN", "DERIVED"):
                 for (c, f), ci in zip(e.rel.rhs, e.rel.cinfo):
                     if ci is not None and ci.origin in ("learned", "fitted") and ci.value:
                         consts.append((ci.value, abs(ci.se / ci.value) if ci.value else 1.0, e.rel.text()))
@@ -2158,7 +2199,9 @@ class Discoverer:
                              f"{h[2]} (hidden variable?)")
         for n in notes:
             mem.note("run", n)
-        novel = sum(1 for e in self.archive.entries if e.cls == "NOVEL" and not e.recalled)
+        novel = sum(1 for e in self.archive.entries
+                    if e.cls == "NOVEL" and not e.recalled
+                    and e.stats["test"] <= self.cfg.accept_err)
         total_t = sum(v[0] for v in self.stage_log.values())
         mem.record_run(dataset=self.name or "data", variables=b.variables, experiments=b.full.n_exp,
                        rows=b.full.n, recalled=self.recalled_n, new=novel,
@@ -2177,6 +2220,8 @@ class Discoverer:
                   for c in ("NOVEL", "DERIVED", "KNOWN", "REDUNDANT")}
         print("\n" + "=" * 76)
         print(f"DISCOVERY ARCHIVE  {self.name}")
+        print(f"  final holdout: {self.b.validation_strategy} "
+              "(not used to select or accept candidates)")
         print("  " + "  ".join(f"{k}={v}" for k, v in counts.items()))
         print("=" * 76)
         for i, e in enumerate(A.ranked()[:top], 1):
@@ -2195,6 +2240,8 @@ class Discoverer:
             print(f"    median rel. error  train {st['train']:.4f} | val {st['val']:.4f} | "
                   f"test {st['test']:.4f} | per-experiment "
                   f"{[round(x, 4) for x in st['per_exp']]}")
+            print(f"    flagged residual outliers (robust MAD screen, retained in evaluation): "
+                  f"{st['residual_outliers']}")
             print(f"    dimensions: {e.dim}")
             if e.aliases:
                 print(f"    equivalent forms collapsed: "
@@ -2267,7 +2314,7 @@ class ActiveDesigner:
             if keep:
                 alive.append(r)
         members += alive
-        full = self.b.full
+        full = self.b.train
         N = 4000
         pts = {}
         for v in self.ctrl:
@@ -2565,6 +2612,7 @@ class Agent:
         self.qcfg = Config(**{**cfg.__dict__, "verbose": False})
         self.raw, self.derived, self.outputs = [], [], set()
         self.extra_exps = set()
+        self.pending_inventions = []
         self.eng, self.bundle = None, None
 
     def say(self, *a):
@@ -2656,7 +2704,9 @@ class Agent:
         mem = self.memory
         if not mem:
             return
-        cols = {k: np.concatenate([c[k] for _, c in self.raw]) for k in self.raw[0][1]}
+        cols = self.bundle.train.cols if self.bundle is not None else {
+            k: np.concatenate([c[k] for _, c in self.raw]) for k in self.raw[0][1]
+        }
         for rec in mem.recall_inventions(list(self.lab.knobs), self.outputs):
             if rec["name"] in {d.name for d in self.derived} or \
                any(d.exps == rec["exps"] for d in self.derived):
@@ -2669,7 +2719,8 @@ class Agent:
             if r <= 0.012:
                 d = DerivedVar(rec["name"], rec["exps"])
                 self.derived.append(d)
-                rec["count"] += 1
+                self.pending_inventions.append(
+                    (rec["name"], rec["exps"], rec["knobs"], t, r))
                 self.say(f"[MEMORY] re-adopted invented variable {d.text()} "
                          f"(roughness of '{t}' vs {d.name}: {r:.4f}) - no search needed")
             else:
@@ -2681,7 +2732,7 @@ class Agent:
         seen = self.explained(eng)
         todo = sorted(o for o in self.outputs if o not in seen)
         made = False
-        full = self.bundle.full.cols
+        full = self.bundle.train.cols
         knobs = list(self.lab.knobs)
         for t in todo:
             self.say(f"[INVENT] output '{t}' is not explained by any hypothesis -> "
@@ -2698,7 +2749,7 @@ class Agent:
             d = DerivedVar(name, res["exps"])
             self.derived.append(d)
             if self.memory:
-                self.memory.remember_invention(name, res["exps"], knobs, t, res["rough"])
+                self.pending_inventions.append((name, res["exps"], knobs, t, res["rough"]))
             made = True
             self.say(f"         INVENTED  {d.text()}   (roughness of {t} vs {name}: "
                      f"{res['rough']:.4f}; best single knob: {res['base']:.3f})")
@@ -2739,6 +2790,7 @@ class Agent:
     # ---- main loop -------------------------------------------------------------
     def run(self):
         self.explore()
+        self.bundle = DataBundle(self.experiments(), self.qcfg, outputs=sorted(self.outputs))
         self.recall_inventions()
         prev = None
         for r in range(self.max_rounds):
@@ -2774,6 +2826,19 @@ class Agent:
                 used |= e.rel.variables()
         self.derived = [d for d in self.derived if d.name in used]
         if self.memory:
+            test_cols = self.bundle.test.cols
+            used_derived = {d.name for d in self.derived}
+            for name, exps, knobs, target, rough in self.pending_inventions:
+                if name not in used_derived or name not in test_cols or target not in test_cols:
+                    continue
+                u, y = test_cols[name], test_cols[target]
+                if np.all(u > 0) and np.all(y > 0):
+                    test_rough = roughness(np.log(u), np.log(y))
+                    if test_rough <= 0.012:
+                        self.memory.remember_invention(name, exps, knobs, target, test_rough)
+                    else:
+                        self.memory.note("lesson", f"invented variable {name} did not generalize to "
+                                                    f"the final holdout (roughness {test_rough:.3f})")
             notes = [f"agent '{self.name}': {self.lab.count} lab measurements, "
                      f"{len(self.derived)} invented variable(s)"] + self.events
             self.eng.commit_memory(context=dict(measurements=self.lab.count,
@@ -3014,19 +3079,21 @@ def _table_from(obj):
     return {str(k): np.asarray(v) for k, v in dict(obj).items()}
 
 
-def _clean(cols, name, min_rows=30):
+def _clean(cols, name, min_rows=15):
     """Keep numeric columns that are mostly present; drop rows with missing/inf values."""
     num = {k: np.asarray(v, float) for k, v in cols.items() if np.asarray(v).dtype != object}
     if not num:
         raise ValueError(f"{name}: no numeric columns")
     n = len(next(iter(num.values())))
-    keep = {k: v for k, v in num.items() if np.isfinite(v).mean() > 0.5}
+    coverage = {k: float(np.isfinite(v).mean()) for k, v in num.items()}
+    keep = {k: v for k, v in num.items() if coverage[k] > 0.5}
+    low_coverage = [k for k in num if coverage[k] <= 0.5]
     ok = np.ones(n, bool)
     for v in keep.values():
         ok &= np.isfinite(v)
     if ok.sum() < min_rows:
-        raise ValueError(f"{name}: only {int(ok.sum())} usable rows (need >= {min_rows})")
-    return {k: v[ok] for k, v in keep.items()}, int(n - ok.sum())
+        raise ValueError(f"{name}: only {int(ok.sum())} complete rows (need >= {min_rows})")
+    return {k: v[ok] for k, v in keep.items()}, int(n - ok.sum()), low_coverage
 
 
 def to_experiments(data, experiment=None):
@@ -3044,15 +3111,22 @@ def to_experiments(data, experiment=None):
             tags = np.asarray(table.pop(experiment))
             for tag in dict.fromkeys(tags.tolist()):
                 m = tags == tag
-                cols, dropped = _clean({k: np.asarray(v)[m] for k, v in table.items()}, f"{label}[{tag}]")
+                cols, dropped, low_coverage = _clean(
+                    {k: np.asarray(v)[m] for k, v in table.items()}, f"{label}[{tag}]")
                 exps.append(Experiment(f"{tag}", cols))
                 if dropped:
                     notes.append(f"{label}[{tag}]: dropped {dropped} rows with missing values")
+                if low_coverage:
+                    notes.append(f"{label}[{tag}]: ignored mostly-missing numeric column(s) "
+                                 f"{low_coverage} (<=50% finite)")
         else:
-            cols, dropped = _clean(table, label)
+            cols, dropped, low_coverage = _clean(table, label)
             exps.append(Experiment(os.path.basename(label) if isinstance(item, str) else label, cols))
             if dropped:
                 notes.append(f"{label}: dropped {dropped} rows with missing values")
+            if low_coverage:
+                notes.append(f"{label}: ignored mostly-missing numeric column(s) "
+                             f"{low_coverage} (<=50% finite)")
     common = [k for k in exps[0].cols if all(k in e.cols for e in exps)]
     if len(common) < 2:
         raise ValueError("experiments share fewer than 2 numeric columns")
@@ -3077,17 +3151,22 @@ class Result:
 
     def summary(self):
         n_exp = self.bundle.full.n_exp
-        lines = [f"{len(self.entries)} independent relationship(s) found "
+        lines = [f"{len(self.entries)} candidate relationship(s) found "
                  f"({self.counts()['REDUNDANT']} equivalent restatements collapsed), "
-                 f"{n_exp} experiment(s), {self.bundle.full.n} rows."]
+                 f"{n_exp} experiment(s), {self.bundle.full.n} rows.",
+                 f"Validation: {self.bundle.validation_strategy}; the final holdout is reported "
+                 "but is not used to select or accept candidates."]
         for d in self.derived:
             lines.append(f"invented variable: {d.text()}")
         for i, e in enumerate(self.entries, 1):
             st = e.stats
+            test_status = "within" if st["test"] <= self.engine.cfg.accept_err else "above"
             lines.append(f"{i}. {e.rel.text()}    [{e.cls}{' - remembered' if e.recalled else ''}; "
                          f"median error {st['test']:.2%} on held-out "
-                         f"data; worst experiment {st['max_exp']:.2%}; interestingness "
-                         f"{e.scores['interestingness']:.2f}"
+                         f"data; worst validation experiment {st['max_exp']:.2%}; interestingness "
+                         f"{e.scores['interestingness']:.2f}; final holdout {test_status} "
+                         f"{self.engine.cfg.accept_err:.0%} threshold; "
+                         f"{st['residual_outliers']} flagged residual outlier(s)"
                          + (f"; dimensions {e.dim}" if e.dim != "n/a" else "") + "]")
         for e in self.entries:
             for w in e.warn:
@@ -3105,21 +3184,29 @@ class Result:
                 source=e.source, complexity=round(e.rel.complexity(), 2),
                 scores={k: round(float(v), 4) for k, v in e.scores.items()},
                 error=dict(train=e.stats["train"], val=e.stats["val"], test=e.stats["test"],
-                           per_experiment=[float(x) for x in e.stats["per_exp"]]),
+                           per_experiment=[float(x) for x in e.stats["per_exp"]],
+                           validation_per_experiment=[float(x) for x in e.stats["validation_per_exp"]]),
+                final_holdout_status=("within_threshold" if
+                                      e.stats["test"] <= self.engine.cfg.accept_err else "above_threshold"),
+                flagged_residual_outliers=int(e.stats["residual_outliers"]),
                 dimensions=e.dim, parameters=list(e.params), remembered=bool(e.recalled),
                 warnings=list(e.warn),
                 constants=[c.describe() for c in e.rel.cinfo if c is not None],
                 equivalent_forms=list(e.aliases)))
         return dict(counts=self.counts(), experiments=self.bundle.full.n_exp,
                     rows=int(self.bundle.full.n),
+                    validation_strategy=self.bundle.validation_strategy,
+                    final_holdout_used_for_selection=False,
                     invented_variables=[d.text() for d in self.derived],
                     notes=self.notes, relations=out)
 
     def to_markdown(self):
         L = ["# Discovery report", "", self.summary().split("\n")[0], ""]
+        L += [f"**Validation:** {self.bundle.validation_strategy}. The final holdout is not used "
+              "to select or accept candidates; its error is shown as an independent check.", ""]
         if self.derived:
             L += ["**Invented variables**", ""] + [f"- `{d.text()}`" for d in self.derived] + [""]
-        L += ["| # | Relation | Class | Test error | Worst experiment | Complexity | Interestingness |",
+        L += ["| # | Relation | Class | Test error | Worst validation experiment | Complexity | Interestingness |",
               "|---|---|---|---|---|---|---|"]
         for i, e in enumerate(self.entries, 1):
             L.append(f"| {i} | `{e.rel.text()}` | {e.cls} | {e.stats['test']:.3%} | "
@@ -3127,6 +3214,7 @@ class Result:
                      f"{e.scores['interestingness']:.2f} |")
         L.append("")
         for i, e in enumerate(self.entries, 1):
+            test_status = "within" if e.stats["test"] <= self.engine.cfg.accept_err else "above"
             L += [f"## {i}. `{e.rel.text()}`", "",
                   f"- implicit form: `{e.rel.implicit_text()}`", f"- found by: {e.source}"]
             L += [f"- {p}" for p in e.params]
@@ -3135,6 +3223,10 @@ class Result:
             L += [f"- scores: accuracy {sc['accuracy']:.2f}, simplicity {sc['simplicity']:.2f}, "
                   f"generality {sc['generality']:.2f}, robustness {sc['robustness']:.2f}, "
                   f"novelty {sc['novelty']:.2f}",
+                  f"- final holdout: {e.stats['test']:.4f} ({test_status} "
+                  f"{self.engine.cfg.accept_err:.0%} threshold)",
+                  f"- flagged residual outliers (robust MAD screen; retained in evaluation): "
+                  f"{e.stats['residual_outliers']}",
                   f"- median relative error: train {e.stats['train']:.4f}, val {e.stats['val']:.4f}, "
                   f"test {e.stats['test']:.4f}; per experiment "
                   f"{[round(float(x), 4) for x in e.stats['per_exp']]}"]
@@ -3419,7 +3511,7 @@ def _find_label_column(table):
         if not (2 <= len(keys) <= 40):
             continue
         sizes = [sum(1 for v in vals if v == k) for k in keys]
-        if min(sizes) < 30:
+        if min(sizes) < 15:
             continue
         cand = (score + (1 if hint else 0), -len(keys), name)
         if best is None or cand > best:
@@ -3464,7 +3556,7 @@ def auto_prepare(group):
                 m = tags == k
                 experiments.append({c: np.asarray(v)[m] for c, v in t.items() if c != lab})
                 names.append(f"{lab}={k}")
-            dec.append(f"column '{lab}' labels {len(keys)} groups of >=30 rows -> treated as "
+            dec.append(f"column '{lab}' labels {len(keys)} groups of >=15 rows -> treated as "
                        f"{len(keys)} separate experiments")
         else:
             experiments.append(t)
@@ -3792,8 +3884,8 @@ def autopilot_once(directory, out_dir, mem_path, seed, recursive, practice_n, lo
         try:
             t = load_any(p)
             nnum = sum(1 for v in t.values() if np.asarray(v).dtype != object)
-            if nnum < 2 or len(next(iter(t.values()))) < 30:
-                log(f"   skipped {os.path.basename(p)}: needs >=2 numeric columns and >=30 rows")
+            if nnum < 2 or len(next(iter(t.values()))) < 15:
+                log(f"   skipped {os.path.basename(p)}: needs >=2 numeric columns and >=15 rows")
                 continue
             tables.append((p, t))
             log(f"   read {os.path.basename(p)}: {len(next(iter(t.values())))} rows, "
