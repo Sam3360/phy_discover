@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from phy_research import (
     continue_investigation,
     main,
     render_markdown,
+    render_prediction_svg,
     run_investigation,
 )
 
@@ -655,6 +657,26 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(stored["dataset"]["sha256"], report["dataset"]["sha256"])
         self.assertEqual(report["experiment_plan"]["status"], "proposed")
         self.assertTrue(report["experiment_plan"]["settings"])
+        self.assertTrue(report["visualizations"])
+        plot = report["visualizations"][0]
+        self.assertLessEqual(plot["plotted_points"], plot["holdout_rows"])
+        self.assertIn("(N)", plot["x_axis"])
+        self.assertIn("(N)", plot["y_axis"])
+        svg_root = ET.fromstring(render_prediction_svg(plot))
+        svg_namespace = "{http://www.w3.org/2000/svg}"
+        self.assertEqual(svg_root.tag, f"{svg_namespace}svg")
+        self.assertEqual(
+            len(svg_root.findall(f".//{svg_namespace}circle")),
+            plot["plotted_points"],
+        )
+        equality_line = next(
+            line for line in svg_root.findall(f".//{svg_namespace}line")
+            if line.attrib.get("stroke") == "#b33b3b"
+        )
+        self.assertAlmostEqual(
+            abs(float(equality_line.attrib["x2"]) - float(equality_line.attrib["x1"])),
+            abs(float(equality_line.attrib["y2"]) - float(equality_line.attrib["y1"])),
+        )
         self.assertFalse(any(
             setting["measurement_performed"]
             for setting in report["experiment_plan"]["settings"]
@@ -765,11 +787,33 @@ class IntegratedResearchTests(unittest.TestCase):
                 report["validation"]["measurement_uncertainty"]["status"],
                 "diagnostic_only",
             )
+            self.assertTrue(report["visualizations"])
+            self.assertLessEqual(len(report["visualizations"]), 3)
+            svg_path = output_path / report["visualizations"][0]["file"]
+            self.assertTrue(svg_path.is_file())
+            markdown = next(output_path.glob("*.md")).read_text(encoding="utf-8")
+            self.assertIn(
+                "Final-holdout prediction plots",
+                markdown,
+            )
+            self.assertIn(
+                f"![{report['visualizations'][0]['title']}]({report['visualizations'][0]['file']})",
+                markdown,
+            )
             self.assertEqual(
                 report["dataset"]["measurement_uncertainties_sha256"],
                 report["reproducibility"]["input_configuration"]
                 ["measurement_uncertainties_sha256"],
             )
+            exported_markdown = output_path / "exported" / "investigation.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                export_code = main([
+                    "research", "export", report["id"], "--db",
+                    str(Path(directory) / "research.sqlite3"), "--format", "md",
+                    "--out", str(exported_markdown),
+                ])
+            self.assertEqual(export_code, 0)
+            self.assertTrue((exported_markdown.parent / report["visualizations"][0]["file"]).is_file())
 
     def test_continuation_rechecks_saved_equations_without_refitting(self):
         def measurements(seed, scale=1.0):

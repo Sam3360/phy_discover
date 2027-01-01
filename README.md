@@ -141,6 +141,15 @@ phy-discover research export RUN_ID --format json --out investigation.json
 phy-discover research continue RUN_ID --source nasa-exoplanets
 ```
 
+Research reports generate up to three observed-versus-predicted SVG scatter plots from the final
+holdout, with the equality line shown for reference. Candidate coefficients are not refit on the
+plotted points. The report JSON retains the plotted coordinates, and the CLI writes SVG files beside
+the Markdown report. Exporting Markdown to a file also writes its referenced SVGs beside it:
+
+```bash
+phy-discover research export RUN_ID --format md --out investigation.md
+```
+
 The optional NASA Exoplanet Archive integration retrieves catalogued period, semi-major-axis,
 and stellar-mass columns through its public TAP endpoint. `--arxiv-query QUERY` optionally
 retrieves arXiv metadata; it does not read or interpret paper claims. Network failures are

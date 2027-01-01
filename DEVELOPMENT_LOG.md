@@ -45,6 +45,9 @@
   rows), preserving multi-file experiment grouping. Continuations can use these snapshots after
   source files are removed; when the files remain, their original byte digest is still checked.
   Reports explicitly mark inputs whose snapshots were omitted.
+- Generate up to three observed-versus-predicted SVG scatter plots from the untouched final holdout.
+  The report JSON retains plotted coordinates, Markdown links the charts, and CLI start/continue
+  and Markdown export write SVG files beside their reports.
 - The pinned CMS dimuon example includes a reproducible descriptive SVG histogram with counts,
   binning, and an explicit caveat that the visualization is not a significance analysis.
 
@@ -68,6 +71,8 @@
   refusal to call a reused digest independent.
 - Multi-file CSV snapshots are exercised by deleting all original experiment files before
   continuation and verifying the saved experiment count and held-out-experiment strategy.
+- SVG output is checked as XML and its rendered point count is tested against the final-holdout
+  plot data; a CLI integration test verifies the linked SVG artifact is written.
 - A live NASA retrieval attempt could not resolve the external endpoint in this environment. No
   actual NASA data or paper metadata were retrieved, and no empirical discovery is claimed.
 
@@ -112,7 +117,8 @@
 - Experiment proposals are not instrument-aware, and no physical experiment has been run.
 - Autonomous investigations can be started and continued manually; there is no background
   scheduler or durable unattended research queue.
-- General investigation reports do not yet generate plots; the pinned CMS example includes only a
-  descriptive histogram, and PDF output is unavailable. Broad real-data benchmarks and the
+- General reports currently generate only observed-versus-predicted plots for up to three
+  candidates; residual distributions, broader visualizations, and PDF output are unavailable.
+  The pinned CMS example includes a separate descriptive histogram. Broad real-data benchmarks and the
   requested end-to-end demonstration with traceable, independent experimental evidence remain
   outstanding pending access to suitable data and network retrieval.
