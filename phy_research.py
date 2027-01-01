@@ -4642,6 +4642,10 @@ def main(argv=None):
         help="create, list, inspect, resume, or report persistent research projects",
     )
     project_actions = project.add_subparsers(dest="project_action", required=True)
+    project_create = project_actions.add_parser("create", help="create a project without running its tasks")
+    project_create.add_argument("--question", required=True)
+    project_create.add_argument("--field", default="general")
+    project_create.add_argument("--db", default="phy_research.sqlite3")
     project_question = project_actions.add_parser("question", help="create and run a project")
     project_question.add_argument("--question", required=True)
     project_question.add_argument("--field", default="general")
@@ -4683,6 +4687,20 @@ def main(argv=None):
     project_resume_discovery.add_argument("--no-discover", dest="discover", action="store_false")
     project_resume.set_defaults(discover=True)
     project_resume.add_argument("--json", action="store_true")
+    project_delegate = project_actions.add_parser(
+        "delegate-aether",
+        help="attach an explicit Aether theory request to a queued computational task",
+    )
+    project_delegate.add_argument("project_id")
+    project_delegate.add_argument("task_id")
+    project_delegate.add_argument("--model", required=True, help="model name reported by Aether capabilities")
+    project_delegate.add_argument("--values", nargs="+", required=True, type=float,
+                                  help="Aether theory parameter values")
+    project_delegate.add_argument(
+        "--rerun", action="store_true",
+        help="explicitly request a fresh Aether experiment for this exact input",
+    )
+    project_delegate.add_argument("--db", default="phy_research.sqlite3")
     args = parser.parse_args(argv)
     if args.command == "datasets":
         return run_dataset_command(args)
@@ -4756,7 +4774,44 @@ def main(argv=None):
             print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
             return 0 if project.status == "completed" else 2
 
+        if args.project_action == "create":
+            project = create_research_project(
+                args.question,
+                field=args.field,
+                database=args.db,
+            )
+            print(json.dumps({
+                "project_id": project.project_id,
+                "tasks": [
+                    {"task_id": task.task_id, "task_type": task.task_type, "title": task.title}
+                    for task in project.tasks
+                ],
+            }, indent=2))
+            return 0
+
         project_repo = ResearchProjectRepository(args.db)
+        if args.project_action == "delegate-aether":
+            from phy_aether import make_request
+
+            project = project_repo.get_project(args.project_id)
+            if project is None:
+                parser.error(f"Research project not found: {args.project_id}")
+            task = next((item for item in project.tasks if item.task_id == args.task_id), None)
+            if task is None:
+                parser.error(f"Research task not found in project: {args.task_id}")
+            try:
+                request = make_request(
+                    project.question, args.model, args.values, project.project_id, task.task_id,
+                    rerun=args.rerun,
+                )
+                project_repo.set_execution_request(project.project_id, task.task_id, request)
+            except ValueError as exc:
+                parser.error(str(exc))
+            print(
+                f"Attached Aether theory request {request['request_id']} to {task.title}. "
+                f"Resume with: phy-discover research project resume {project.project_id} --db {args.db}"
+            )
+            return 0
         if args.project_action == "list":
             rows = project_repo.list_projects()
             for row in rows:

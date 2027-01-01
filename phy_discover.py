@@ -3999,6 +3999,12 @@ def autopilot(args, mem_path):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "integrations":
+        if len(sys.argv) < 3 or sys.argv[2] != "aether":
+            print("usage: phy-discover integrations aether {status,capabilities,recent}", file=sys.stderr)
+            return 2
+        from phy_aether import main as aether_main
+        return aether_main(sys.argv[3:])
     if len(sys.argv) > 1 and sys.argv[1] in ("knowledge", "research", "datasets"):
         from phy_research import main as research_main
         return research_main(sys.argv[1:])
