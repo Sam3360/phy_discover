@@ -2007,11 +2007,13 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         raise ValueError("dataset_provenance.independence_reason must be a string")
     data_kind = dataset_provenance.get("data_kind")
     if data_kind is not None and data_kind not in (
-        "observed", "published", "catalogue", "simulated", "user_provided_unclassified"
+        "observed", "observational", "experimental", "published",
+        "published_observational", "published_experimental", "catalogue",
+        "simulated", "user_provided_unclassified",
     ):
         raise ValueError(
-            "dataset_provenance.data_kind must be observed, published, catalogue, simulated, "
-            "or user_provided_unclassified"
+            "dataset_provenance.data_kind must be an observed, experimental, published, "
+            "catalogue, simulated, or user_provided_unclassified classification"
         )
     if measurement_uncertainties is not None and source is not None:
         raise ValueError("measurement_uncertainties are supported for local datasets, not external sources")
@@ -4617,6 +4619,11 @@ def main(argv=None):
     question_project.add_argument("--out-dir", default=".")
     question_project.add_argument("--db", default="phy_research.sqlite3")
     question_project.add_argument("--dataset-cache-dir")
+    question_project.add_argument("--dataset", nargs="+",
+                                  help="optional local CSV dataset(s), one experiment per file")
+    question_project.add_argument("--units", help="JSON file mapping variable names to units")
+    question_project.add_argument("--provenance", help="JSON file describing dataset source and classification")
+    question_project.add_argument("--outputs", nargs="+", help="measured response variable(s)")
     question_project.add_argument("--seed", type=int, default=42)
     question_project_discovery = question_project.add_mutually_exclusive_group()
     question_project_discovery.add_argument(
@@ -4656,6 +4663,11 @@ def main(argv=None):
     project_question.add_argument("--out-dir", default=".")
     project_question.add_argument("--db", default="phy_research.sqlite3")
     project_question.add_argument("--dataset-cache-dir")
+    project_question.add_argument("--dataset", nargs="+",
+                                  help="optional local CSV dataset(s), one experiment per file")
+    project_question.add_argument("--units", help="JSON file mapping variable names to units")
+    project_question.add_argument("--provenance", help="JSON file describing dataset source and classification")
+    project_question.add_argument("--outputs", nargs="+", help="measured response variable(s)")
     project_question.add_argument("--seed", type=int, default=42)
     project_question_discovery = project_question.add_mutually_exclusive_group()
     project_question_discovery.add_argument("--discover", dest="discover", action="store_true",
@@ -4680,6 +4692,11 @@ def main(argv=None):
     project_resume.add_argument("--out-dir", default=".")
     project_resume.add_argument("--db", default="phy_research.sqlite3")
     project_resume.add_argument("--dataset-cache-dir")
+    project_resume.add_argument("--dataset", nargs="+",
+                                help="optional local CSV dataset(s), one experiment per file")
+    project_resume.add_argument("--units", help="JSON file mapping variable names to units")
+    project_resume.add_argument("--provenance", help="JSON file describing dataset source and classification")
+    project_resume.add_argument("--outputs", nargs="+", help="measured response variable(s)")
     project_resume.add_argument("--seed", type=int, default=42)
     project_resume_discovery = project_resume.add_mutually_exclusive_group()
     project_resume_discovery.add_argument("--discover", dest="discover", action="store_true",
@@ -4687,6 +4704,27 @@ def main(argv=None):
     project_resume_discovery.add_argument("--no-discover", dest="discover", action="store_false")
     project_resume.set_defaults(discover=True)
     project_resume.add_argument("--json", action="store_true")
+    project_validate = project_actions.add_parser(
+        "validate",
+        help="evaluate saved hypotheses unchanged against a new, explicitly sourced dataset",
+    )
+    project_validate.add_argument("project_id")
+    project_validate.add_argument("--dataset", nargs="+", required=True,
+                                  help="new local CSV file(s), one experiment per file")
+    project_validate.add_argument("--units", help="JSON file mapping variable names to units")
+    project_validate.add_argument(
+        "--provenance", required=True,
+        help="JSON file with source citation and evidence class; independence may be left unknown",
+    )
+    project_validate.add_argument(
+        "--uncertainties",
+        help="JSON mapping measured response variables to aligned 1-sigma arrays",
+    )
+    project_validate.add_argument("--seed", type=int, default=42)
+    project_validate.add_argument("--accept-error", type=float, default=0.02)
+    project_validate.add_argument("--out-dir", default=".")
+    project_validate.add_argument("--db", default="phy_research.sqlite3")
+    project_validate.add_argument("--json", action="store_true")
     project_delegate = project_actions.add_parser(
         "delegate-aether",
         help="attach an explicit Aether theory request to a queued computational task",
@@ -4702,6 +4740,37 @@ def main(argv=None):
     )
     project_delegate.add_argument("--db", default="phy_research.sqlite3")
     args = parser.parse_args(argv)
+
+    def project_input_options():
+        dataset_paths = getattr(args, "dataset", None)
+        units_path = getattr(args, "units", None)
+        provenance_path = getattr(args, "provenance", None)
+        if not dataset_paths:
+            if units_path or provenance_path:
+                parser.error("--units and --provenance require --dataset")
+            return {}
+        try:
+            units = (
+                json.loads(Path(units_path).read_text(encoding="utf-8"))
+                if units_path else None
+            )
+            provenance = (
+                json.loads(Path(provenance_path).read_text(encoding="utf-8"))
+                if provenance_path else None
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read dataset metadata: {exc}")
+        if units is not None and not isinstance(units, dict):
+            parser.error("units JSON must be an object")
+        if provenance is not None and not isinstance(provenance, dict):
+            parser.error("provenance JSON must be an object")
+        return {
+            "dataset": dataset_paths,
+            "units": units,
+            "dataset_provenance": provenance,
+            "outputs": getattr(args, "outputs", None),
+        }
+
     if args.command == "datasets":
         return run_dataset_command(args)
     repo = ResearchRepository(args.db)
@@ -4713,6 +4782,7 @@ def main(argv=None):
             render_project_json,
             render_project_markdown,
             run_research_project,
+            validate_project_hypotheses,
             write_project_reports,
         )
 
@@ -4739,6 +4809,7 @@ def main(argv=None):
                 database=args.db,
                 seed=args.seed,
                 resume=bool(args.resume),
+                **project_input_options(),
             )
             reports = write_project_reports(project, args.out_dir)
             content = (
@@ -4764,6 +4835,7 @@ def main(argv=None):
                 dataset_cache_dir=args.dataset_cache_dir,
                 database=args.db,
                 seed=args.seed,
+                **project_input_options(),
             )
             reports = write_project_reports(project, args.out_dir)
             content = (
@@ -4820,6 +4892,49 @@ def main(argv=None):
                 print("No research projects found.")
             return 0
 
+        if args.project_action == "validate":
+            try:
+                units = (
+                    json.loads(Path(args.units).read_text(encoding="utf-8"))
+                    if args.units else None
+                )
+                provenance = json.loads(
+                    Path(args.provenance).read_text(encoding="utf-8")
+                )
+                uncertainties = (
+                    json.loads(Path(args.uncertainties).read_text(encoding="utf-8"))
+                    if args.uncertainties else None
+                )
+                if units is not None and not isinstance(units, dict):
+                    raise ValueError("units JSON must be an object")
+                if not isinstance(provenance, dict):
+                    raise ValueError("provenance JSON must be an object")
+                if uncertainties is not None and not isinstance(uncertainties, dict):
+                    raise ValueError("uncertainties JSON must be an object")
+                project = validate_project_hypotheses(
+                    args.project_id,
+                    args.dataset,
+                    units=units,
+                    provenance=provenance,
+                    database=args.db,
+                    seed=args.seed,
+                    accept_err=args.accept_error,
+                    measurement_uncertainties=uncertainties,
+                )
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                parser.error(f"Could not validate project hypotheses: {exc}")
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(
+                f"\nSaved {reports['markdown']} and {reports['json']}; "
+                f"project id {project.project_id}"
+            )
+            return 0
+
         if args.project_action == "show":
             project = project_repo.get_project(args.project_id)
             if project is None:
@@ -4847,6 +4962,7 @@ def main(argv=None):
                 database=args.db,
                 seed=args.seed,
                 resume=True,
+                **project_input_options(),
             )
             reports = write_project_reports(project, args.out_dir)
             content = (
