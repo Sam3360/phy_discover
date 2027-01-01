@@ -29,7 +29,7 @@
 
 ### Verified
 
-- The full test suite passes: 28 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 29 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, and competing-model setting ranking. These are implementation tests, not

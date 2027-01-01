@@ -428,6 +428,40 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertIn(first["id"], {row["run_id"] for row in classification_search})
         self.assertEqual(wrong_field, [])
 
+    def test_non_independent_data_demotes_a_supported_candidate(self):
+        rng = np.random.default_rng(42)
+        x = np.exp(rng.uniform(-1, 2, 100))
+        z = np.exp(rng.uniform(-1, 2, 100))
+        y = 2 * x + 3 * z + rng.normal(0, 0.005, 100)
+        data = {"Y": y, "X": x, "Z": z}
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = run_investigation(
+                "Check a synthetic response relation.", field="general",
+                dataset=data, outputs=["Y"],
+                database=Path(directory) / "baseline.sqlite3",
+            )
+            dependent = run_investigation(
+                "Check a synthetic response relation.", field="general",
+                dataset=data, outputs=["Y"],
+                dataset_provenance={
+                    "independent_validation": False,
+                    "independence_reason": "the response was derived from the input variables",
+                },
+                database=Path(directory) / "dependent.sqlite3",
+            )
+
+        baseline_hypothesis = next(
+            item for item in baseline["hypotheses"] if item["relation"] == "Y = 2*X + 3*Z"
+        )
+        dependent_hypothesis = next(
+            item for item in dependent["hypotheses"] if item["relation"] == "Y = 2*X + 3*Z"
+        )
+        self.assertEqual(baseline_hypothesis["classification"], "supported_candidate")
+        self.assertEqual(dependent_hypothesis["classification"], "promising_hypothesis")
+        self.assertEqual(dependent_hypothesis["confidence"]["level"], "low")
+        self.assertEqual(dependent["experiment_plan"]["status"], "blocked")
+
     def test_continuation_rejects_a_modified_original_file(self):
         rng = np.random.default_rng(2160)
         mass = np.exp(rng.uniform(np.log(0.1), np.log(12), 45))
