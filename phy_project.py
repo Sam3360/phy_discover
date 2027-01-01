@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -40,6 +41,11 @@ from phy_knowledge import (
     build_physics_hypothesis_basis,
     check_equation,
     identify_knowledge_gaps,
+)
+from phy_inference import (
+    fit_power_law_candidates,
+    rank_experiment_settings,
+    scientific_conclusion,
 )
 
 
@@ -179,6 +185,23 @@ def analyse_question(question: str, field: str = "general") -> dict:
         if " and " in tail:
             left, right = tail.split(" and ", 1)
             between = (left.strip(), right.strip())
+    elif re.search(r"\bhow does\b", lowered):
+        match = re.search(
+            r"\bhow does\s+(.+?)\s+(?:affect|depend on|change|influence)\s+(.+?)(?:\?|$)",
+            lowered,
+        )
+        if match:
+            between = (match.group(1).strip(), match.group(2).strip(" ?"))
+    elif re.search(r"\beffect of\b", lowered):
+        match = re.search(r"\beffect of\s+(.+?)\s+on\s+(.+?)(?:\?|$)", lowered)
+        if match:
+            between = (match.group(1).strip(), match.group(2).strip(" ?"))
+
+    for side in (() if between is None else between):
+        name = side.strip()
+        if name and name not in quantities:
+            concepts.append(name)
+            quantities[name] = {"symbol": "unknown", "unit": "unknown"}
     independent = []
     dependent = []
     if between:
@@ -395,6 +418,14 @@ class ResearchProjectRepository:
                     record_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     UNIQUE (project_id, identity_key)
+                );
+                CREATE TABLE IF NOT EXISTS research_inference_records (
+                    inference_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES research_projects(project_id) ON DELETE CASCADE,
+                    task_id TEXT,
+                    inference_type TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS research_tasks_project_status
                     ON research_tasks(project_id, status);
@@ -705,6 +736,55 @@ class ResearchProjectRepository:
             identity_key = evidence_identity(evidence)
             saved_row = next(row for row in rows if row["identity_key"] == identity_key)
         return json.loads(saved_row["record_json"])
+
+    def record_inference(self, project_id: str, task_id: str | None,
+                         inference_type: str, record: dict) -> dict:
+        if not isinstance(record, dict):
+            raise TypeError("inference record must be a JSON object")
+        inference_id = str(uuid.uuid4())
+        now = _utc_now()
+        with self.connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM research_projects WHERE project_id=?", (project_id,)
+            ).fetchone():
+                raise ValueError(f"Research project not found: {project_id}")
+            db.execute(
+                """INSERT INTO research_inference_records
+                   (inference_id,project_id,task_id,inference_type,record_json,created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    inference_id, project_id, task_id, inference_type,
+                    json.dumps(_json_safe(record), sort_keys=True), now,
+                ),
+            )
+        return {
+            "inference_id": inference_id,
+            "project_id": project_id,
+            "task_id": task_id,
+            "inference_type": inference_type,
+            "created_at": now,
+            "record": record,
+        }
+
+    def inference_history(self, project_id: str, limit=50) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT inference_id,project_id,task_id,inference_type,record_json,created_at
+                   FROM research_inference_records
+                   WHERE project_id=? ORDER BY created_at DESC,inference_id DESC LIMIT ?""",
+                (project_id, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "inference_id": row["inference_id"],
+                "project_id": row["project_id"],
+                "task_id": row["task_id"],
+                "inference_type": row["inference_type"],
+                "created_at": row["created_at"],
+                "record": json.loads(row["record_json"]),
+            }
+            for row in rows
+        ]
 
     def add_task(self, project_id: str, task_type: str, title: str, description: str,
                  dependencies: Iterable[str] = (), required_assertions=None, priority=100):
@@ -1234,7 +1314,15 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
         for name in dependent_names:
             normalized = name.lower()
             for candidate in candidate_variables:
-                if normalized in candidate.lower() or candidate.lower() in normalized:
+                candidate_normalized = re.sub(r"[^a-z0-9]+", "", candidate.lower())
+                phrase_normalized = re.sub(r"[^a-z0-9]+", "", normalized)
+                if (
+                    phrase_normalized
+                    and (
+                        phrase_normalized in candidate_normalized
+                        or candidate_normalized in phrase_normalized
+                    )
+                ):
                     discovered_outputs.append(candidate)
                     break
         if not discovered_outputs:
@@ -1266,12 +1354,67 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
             fingerprints = _fingerprint_hypothesis(hypothesis, input_tables)
             if fingerprints is not None:
                 hypothesis_fingerprints[hypothesis_key(hypothesis)] = fingerprints
+    inference = None
+    if input_tables:
+        table = input_tables[0]
+        dependent_names = [
+            name for name in selected_outputs
+            if name in table
+        ] if dataset is not None else []
+        if not dependent_names:
+            dependent_names = [
+                name for name in table
+                if name in project.analysis.get("candidate_dependent_variables", [])
+            ]
+        dependent = dependent_names[0] if dependent_names else None
+        if dependent:
+            try:
+                inference = fit_power_law_candidates(
+                    table,
+                    dependent,
+                    uncertainty=None,
+                    seed=seed,
+                )
+                if inference.get("status") == "available":
+                    models = inference["models"]
+                    plan = report.get("experiment_plan") or {}
+                    settings = plan.get("settings", [])
+                    prediction_map = {}
+                    for setting_index, setting in enumerate(settings):
+                        key = json.dumps(setting.get("set", {}), sort_keys=True)
+                        prediction_map[key] = setting.get("predictions", {})
+                    if prediction_map:
+                        inference["experiment_design"] = rank_experiment_settings(
+                            prediction_map,
+                            parameter_sensitivity={
+                                key: len(value)
+                                for key, value in prediction_map.items()
+                            },
+                        )
+                    else:
+                        inference["experiment_design"] = rank_experiment_settings({
+                            "no_discriminating_setting_identified": {
+                                model["equation"]: model["information_criteria"]["AIC"]
+                                for model in models
+                            }
+                        })
+            except (ValueError, TypeError) as exc:
+                inference = {
+                    "status": "not_performed",
+                    "reason": str(exc),
+                }
+        else:
+            inference = {
+                "status": "not_performed",
+                "reason": "No dependent variable could be identified for generic inference.",
+            }
     return {
         "provider": provider_outcome,
         "investigation_id": report.get("id"),
         "investigation_status": report.get("status"),
         "analysis_complete": analysis_complete,
         "validation_recorded": validation_recorded,
+        "inference": inference,
         "hypotheses": report.get("hypotheses", []),
         "validation": report.get("validation", {}),
         "dataset": report.get("dataset", {}),
@@ -2095,6 +2238,22 @@ def _execute_experimental_task(project: ResearchProject, task: ResearchTask,
         "hypotheses_to_distinguish": hypotheses,
         "independent_evidence_status": "none_collected_by_project",
     }
+    inference = prior_results.get("inference")
+    if isinstance(inference, dict):
+        plan["inference_status"] = inference.get("status")
+        plan["model_comparison"] = [
+            {
+                "equation": model.get("equation"),
+                "AIC": model.get("information_criteria", {}).get("AIC"),
+                "BIC": model.get("information_criteria", {}).get("BIC"),
+                "identifiability": model.get("identifiability"),
+                "stability": model.get("stability", {}).get("status"),
+            }
+            for model in inference.get("models", [])
+        ]
+        plan["recommended_experiment_design"] = (
+            inference.get("experiment_design", {}).get("recommendations", [])[:3]
+        )
     provider_evidence = prior_results.get("provider", {}).get("selected_candidate")
     evidence_class = None
     if provider_evidence:
@@ -2230,6 +2389,13 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                         input_provenance=dataset_provenance,
                         input_outputs=outputs,
                     )
+                if task_result.get("inference"):
+                    repository.record_inference(
+                        project.project_id,
+                        task.task_id,
+                        "parameter_and_model_inference",
+                        task_result["inference"],
+                    )
                 prior_results.update(task_result)
                 if task_result.get("dataset"):
                     evidence.append({
@@ -2335,6 +2501,23 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                     required_assertions=DEFAULT_ASSERTIONS["validation"],
                     priority=45,
                 )
+                inference = task_result.get("inference")
+                if isinstance(inference, dict) and inference.get("status") == "available":
+                    current_project = repository.get_project(project_id)
+                    if not any(
+                        item.title == "Test the highest-information discriminating observation"
+                        for item in current_project.tasks
+                    ):
+                        repository.add_task(
+                            project_id,
+                            "experimental",
+                            "Test the highest-information discriminating observation",
+                            "Use the inference-ranked settings to propose an observation that "
+                            "separates competing predictions; retain uncertainty and feasibility.",
+                            dependencies=[task.task_id],
+                            required_assertions=DEFAULT_ASSERTIONS["experimental"],
+                            priority=55,
+                        )
         executed += 1
 
         if executed == cycles_before:
@@ -2363,6 +2546,35 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
     synthesis = synthesize_evidence(hypotheses, evidence)
     synthesis["next_useful_investigation"] = _next_useful_investigation(project)
     synthesis["execution_summary"] = conclusion
+    inference_history = repository.inference_history(project_id, limit=20)
+    primary_inference = (
+        inference_history[0]["record"] if inference_history else None
+    )
+    scientific = scientific_conclusion(
+        evidence,
+        competing_models=(
+            primary_inference.get("models", [])
+            if isinstance(primary_inference, dict)
+            else []
+        ),
+        inference=(
+            primary_inference.get("models", [None])[0]
+            if isinstance(primary_inference, dict)
+            and primary_inference.get("models")
+            else None
+        ),
+    )
+    synthesis["scientific_conclusion"] = scientific
+    synthesis["inference_history"] = [
+        {
+            "inference_id": item["inference_id"],
+            "task_id": item["task_id"],
+            "inference_type": item["inference_type"],
+            "created_at": item["created_at"],
+            "status": item["record"].get("status"),
+        }
+        for item in inference_history
+    ]
     results = dict(project.results)
     results.update({
         "executed_tasks": executed,
@@ -2397,6 +2609,19 @@ def _merge_sources(existing, incoming):
 def _next_useful_investigation(project: ResearchProject) -> str:
     blocked = [task.title for task in project.tasks if task.status in ("blocked", "failed")]
     inconclusive = [task.title for task in project.tasks if task.status == "inconclusive"]
+    inference_results = []
+    for task in project.tasks:
+        if isinstance(task.result, dict) and isinstance(task.result.get("inference"), dict):
+            inference_results.append(task.result["inference"])
+    for inference in inference_results:
+        if inference.get("status") == "available":
+            for model in inference.get("models", []):
+                if model.get("identifiability") in ("poorly_constrained", "unidentifiable_or_singular"):
+                    return "Schedule additional parameter-estimation observations to improve identifiability."
+                if model.get("stability", {}).get("status") == "unstable":
+                    return "Perform robustness analysis and independent validation before trusting this model."
+            if inference.get("models"):
+                return "Select the best-ranked discriminating observation and test competing predictions."
     if blocked:
         return f"Resolve the evidence or task failure behind: {blocked[0]}."
     if inconclusive:
@@ -2576,6 +2801,32 @@ def render_project_markdown(project: ResearchProject) -> str:
             lines.append("- No unsupported or newly invented hypothesis was generated.")
     else:
         lines.append("- No physics-informed hypothesis basis was generated.")
+
+    inference_history = project.conclusion.get("inference_history", []) if isinstance(project.conclusion, dict) else []
+    lines += ["", "## Scientific inference"]
+    if inference_history:
+        lines.append(f"- Persistent inference records: {len(inference_history)}")
+        for item in inference_history:
+            lines.append(
+                f"  - `{item.get('inference_id')}`: "
+                f"{item.get('inference_type')} — status `{item.get('status')}`"
+            )
+    else:
+        lines.append("- No reusable inference record was persisted.")
+    scientific = project.conclusion.get("scientific_conclusion", {}) if isinstance(project.conclusion, dict) else {}
+    if scientific:
+        lines += [
+            "",
+            "## Scientific conclusion",
+            f"- Classification: `{scientific.get('classification', 'not_testable')}`",
+            f"- Supporting independent evidence IDs: "
+            f"{', '.join(str(item) for item in scientific.get('supporting_evidence_ids', []) if item) or 'none'}",
+            f"- Contradicting independent evidence IDs: "
+            f"{', '.join(str(item) for item in scientific.get('contradicting_evidence_ids', []) if item) or 'none'}",
+            f"- Unknown-independence evidence IDs: "
+            f"{', '.join(str(item) for item in scientific.get('unknown_independence_evidence_ids', []) if item) or 'none'}",
+            f"- Reasoning: {scientific.get('reasoning', '')}",
+        ]
 
     lines += ["", "## Datasets and evidence"]
     if project.evidence:
