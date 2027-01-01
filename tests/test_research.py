@@ -1,15 +1,20 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
+import phy_discover as engine
 from phy_research import (
     ArxivSearch,
     NasaExoplanetArchive,
     ResearchRepository,
+    _experiment_plan,
+    _residual_association_screen,
     continue_investigation,
+    render_markdown,
     run_investigation,
 )
 
@@ -121,11 +126,206 @@ class KnowledgeBaseTests(unittest.TestCase):
 
 
 class IntegratedResearchTests(unittest.TestCase):
+    def test_noise_only_investigation_does_not_claim_a_research_gap(self):
+        rng = np.random.default_rng(5150)
+        n = 120
+        data = {
+            "x": np.exp(rng.uniform(-2, 2, n)),
+            "z": np.exp(rng.uniform(-2, 2, n)),
+            "Y": np.exp(rng.uniform(-2, 2, n)),
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_investigation(
+                "Check whether independent measurements show a relation.",
+                field="general", dataset=data,
+                database=Path(directory) / "research.sqlite3", seed=4,
+            )
+
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(report["gap"]["status"], "inconclusive")
+        self.assertFalse(any(
+            hypothesis["classification"] in ("supported_candidate", "promising_hypothesis")
+            for hypothesis in report["hypotheses"]
+        ))
+
+    def test_known_model_residual_screen_flags_unadjusted_training_leads(self):
+        x = np.linspace(0.5, 2.0, 40)
+        resistance = np.linspace(2.0, 4.0, 40)
+        temperature = np.linspace(100.0, 300.0, 40)
+        voltage = x * resistance * (1 + 0.001 * temperature)
+        relation = engine.Relation(
+            engine.Feature.mono({"V": 1}),
+            [(1, engine.Feature.mono({"I": 1, "R": 1}))],
+        )
+        bundle = SimpleNamespace(
+            train=SimpleNamespace(cols={
+                "V": voltage, "I": x, "R": resistance, "T": temperature,
+            })
+        )
+
+        leads = _residual_association_screen(relation, bundle)
+
+        self.assertEqual([lead["variable"] for lead in leads], ["T"])
+        self.assertAlmostEqual(leads[0]["spearman_rho"], 1.0)
+        self.assertIn("training observations only", leads[0]["screen"])
+        self.assertIn("causality were not assessed", leads[0]["interpretation"])
+
+    def test_experiment_design_ranks_settings_that_separate_competing_models(self):
+        x = np.linspace(1, 10, 100)
+        linear = engine.Relation(
+            engine.Feature.mono({"y": 1}),
+            [(2, engine.Feature.mono({"x": 1}))],
+        )
+        curved = engine.Relation(
+            engine.Feature.mono({"y": 1}),
+            [(2, engine.Feature.mono({"x": 1})),
+             (0.1, engine.Feature.mono({"x": 2}))],
+        )
+        entries = [
+            SimpleNamespace(rel=relation, stats={"test": 0.001}, dim="consistent",
+                            cls="NOVEL", source="controlled test")
+            for relation in (linear, curved)
+        ]
+        bundle = SimpleNamespace(
+            full=SimpleNamespace(cols={"x": x, "fixed_control": np.ones_like(x)})
+        )
+
+        plan = _experiment_plan(entries, bundle, threshold=0.02)
+
+        self.assertEqual(plan["controls_to_set"], ["x"])
+        self.assertEqual(
+            plan["discrimination_status"], "candidate_models_separated_at_screened_settings"
+        )
+        spreads = [setting["relative_prediction_spread"] for setting in plan["settings"]]
+        self.assertEqual(spreads, sorted(spreads, reverse=True))
+        self.assertGreater(spreads[0], 0.05)
+        self.assertFalse(any(setting["measurement_performed"] for setting in plan["settings"]))
+        self.assertIn("10th–90th percentiles", plan["screening_range"])
+
+    def test_experiment_design_does_not_claim_discrimination_without_competitors(self):
+        x = np.linspace(1, 10, 30)
+        relation = engine.Relation(
+            engine.Feature.mono({"y": 1}),
+            [(2, engine.Feature.mono({"x": 1}))],
+        )
+        entry = SimpleNamespace(rel=relation, stats={"test": 0.001}, dim="consistent",
+                                cls="NOVEL", source="controlled test")
+        bundle = SimpleNamespace(full=SimpleNamespace(cols={"x": x}))
+
+        plan = _experiment_plan([entry], bundle, threshold=0.02)
+
+        self.assertEqual(plan["discrimination_status"], "no_competing_hypotheses")
+        self.assertTrue(all(s["relative_prediction_spread"] is None for s in plan["settings"]))
+
+    def test_thermodynamic_and_electromagnetic_regression_fixtures(self):
+        rng = np.random.default_rng(77)
+        n = 90
+        current = np.exp(rng.uniform(np.log(0.01), np.log(4), n))
+        resistance = np.exp(rng.uniform(np.log(1), np.log(500), n))
+        voltage = current * resistance * (1 + rng.normal(0, 0.001, n))
+        amount = np.exp(rng.uniform(np.log(0.02), np.log(5), n))
+        temperature = rng.uniform(220, 700, n)
+        volume = np.exp(rng.uniform(np.log(0.003), np.log(0.2), n))
+        pressure = amount * 8.314462618 * temperature / volume * (
+            1 + rng.normal(0, 0.001, n)
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            ohm = run_investigation(
+                "Check Ohm-law recovery.", field="electromagnetism",
+                dataset={"V": voltage, "I": current, "R": resistance},
+                units={"V": "V", "I": "A", "R": "ohm"},
+                database=Path(directory) / "ohm.sqlite3", seed=7,
+            )
+            gas = run_investigation(
+                "Check ideal-gas law recovery.", field="thermodynamics",
+                dataset={"P": pressure, "V": volume, "n": amount, "T": temperature},
+                units={"P": "Pa", "V": "m^3", "n": "mol", "T": "K"},
+                database=Path(directory) / "gas.sqlite3", seed=8,
+            )
+
+        for report in (ohm, gas):
+            recovered = [h for h in report["hypotheses"]
+                         if h["classification"] == "rediscovered_relationship"]
+            self.assertTrue(recovered)
+            self.assertLess(recovered[0]["validation"]["held_out_median_relative_error"], 0.02)
+            self.assertFalse(recovered[0]["validation"]["dimensions"].startswith("INCONSISTENT"))
+            self.assertTrue(recovered[0]["known_law_matches"])
+
+    def test_known_model_residuals_become_a_cautious_research_question(self):
+        rng = np.random.default_rng(92)
+        n = 100
+        current = np.exp(rng.uniform(np.log(0.03), np.log(1), n))
+        resistance = np.exp(rng.uniform(np.log(1), np.log(30), n))
+        voltage = (current * resistance + 2.5) * (1 + rng.normal(0, 0.001, n))
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_investigation(
+                "Check whether Ohm's law describes the measured voltage.",
+                field="electromagnetism",
+                dataset={"V": voltage, "I": current, "R": resistance},
+                units={"V": "V", "I": "A", "R": "ohm"},
+                database=Path(directory) / "research.sqlite3", seed=7,
+            )
+
+        self.assertEqual(report["gap"]["status"], "known_model_mismatch_requires_investigation")
+        self.assertIn("not evidence of new physics", report["gap"]["summary"])
+        self.assertEqual(report["validation"]["catalog_model_comparisons"][0]["id"], "ohms-law")
+        self.assertGreater(
+            report["validation"]["catalog_model_comparisons"][0]["held_out_error"], 0.02
+        )
+        self.assertIn("testable_question", report["gap"])
+
+    def test_gap_report_surfaces_temperature_as_an_exploratory_residual_lead(self):
+        rng = np.random.default_rng(77)
+        n = 120
+        current = np.exp(rng.uniform(np.log(0.1), np.log(3), n))
+        resistance = np.exp(rng.uniform(np.log(2), np.log(20), n))
+        temperature = rng.uniform(100, 300, n)
+        voltage = current * resistance * (1 + 0.001 * temperature) * (
+            1 + rng.normal(0, 0.001, n)
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = run_investigation(
+                "Check whether Ohm-law residuals co-vary with temperature.",
+                field="electromagnetism",
+                dataset={"V": voltage, "I": current, "R": resistance, "T": temperature},
+                units={"V": "V", "I": "A", "R": "ohm", "T": "K"},
+                database=Path(directory) / "research.sqlite3", seed=9,
+            )
+
+        comparison = next(
+            item for item in report["validation"]["catalog_model_comparisons"]
+            if item["id"] == "ohms-law"
+        )
+        self.assertEqual(report["gap"]["status"], "known_model_mismatch_requires_investigation")
+        self.assertEqual(
+            comparison["residual_association_leads"][0]["variable"], "T"
+        )
+        self.assertEqual(
+            comparison["residual_association_screen_settings"]["minimum_complete_rows"], 10
+        )
+        self.assertEqual(
+            comparison["residual_association_screen_settings"]["minimum_absolute_spearman_rho"],
+            0.5,
+        )
+        self.assertIn(
+            "training observations only",
+            comparison["residual_association_leads"][0]["screen"],
+        )
+        self.assertIn("not evidence of new physics", report["gap"]["summary"])
+        self.assertIn("independently collected repeat", report["gap"]["testable_question"])
+        self.assertIn("T", report["gap"]["testable_question"])
+
     def test_investigation_continues_from_its_saved_snapshot(self):
         rng = np.random.default_rng(216)
         mass = np.exp(rng.uniform(np.log(0.1), np.log(12), 60))
         acceleration = np.exp(rng.uniform(np.log(0.5), np.log(20), 60))
-        data = {"F": mass * acceleration, "m": mass, "a": acceleration}
+        force = mass * acceleration
+        force[0] = np.nan
+        data = {"F": force, "m": mass, "a": acceleration}
         units = {"F": "N", "m": "kg", "a": "m/s^2"}
 
         with tempfile.TemporaryDirectory() as directory:
@@ -135,14 +335,53 @@ class IntegratedResearchTests(unittest.TestCase):
                 dataset=data, units=units, database=db, seed=7,
             )
             second = continue_investigation(first["id"], database=db)
-            history = ResearchRepository(db).history(5)
+            repository = ResearchRepository(db)
+            history = repository.history(5)
+            searchable = repository.search_investigations(
+                "newton", field="classical mechanics", limit=10
+            )
+            equation_search = repository.search_investigations(
+                "=", field="classical mechanics", limit=10
+            )
+            classification_search = repository.search_investigations(
+                "rediscovered_relationship", field="classical mechanics", limit=10
+            )
+            wrong_field = repository.search_investigations(
+                "newton", field="thermodynamics", limit=10
+            )
 
         self.assertEqual(second["parent_run_id"], first["id"])
         self.assertIn("reused snapshot", second["dataset"]["source"])
         self.assertEqual(second["dataset"]["sha256"], first["dataset"]["sha256"])
         self.assertEqual(second["dataset"]["units"], units)
+        self.assertEqual(second["dataset"]["rows"], first["dataset"]["rows"])
         self.assertEqual(next(row for row in history if row["run_id"] == second["id"])
                          ["parent_run_id"], first["id"])
+        self.assertEqual(
+            {row["run_id"] for row in searchable}, {first["id"], second["id"]}
+        )
+        self.assertIn(first["id"], {row["run_id"] for row in equation_search})
+        self.assertIn(first["id"], {row["run_id"] for row in classification_search})
+        self.assertEqual(wrong_field, [])
+
+    def test_continuation_rejects_a_modified_original_file(self):
+        rng = np.random.default_rng(2160)
+        mass = np.exp(rng.uniform(np.log(0.1), np.log(12), 45))
+        acceleration = np.exp(rng.uniform(np.log(0.5), np.log(20), 45))
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            csv_path = Path(directory) / "readings.csv"
+            np.savetxt(csv_path, np.column_stack([mass * acceleration, mass, acceleration]),
+                       delimiter=",", header="F,m,a", comments="")
+            first = run_investigation(
+                "Check force scaling.", field="classical mechanics",
+                dataset=csv_path, units={"F": "N", "m": "kg", "a": "m/s^2"},
+                database=db, seed=2,
+            )
+            csv_path.write_text(csv_path.read_text() + "100,5,20\n")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                continue_investigation(first["id"], database=db)
 
     def test_simulated_regression_fixture_runs_pipeline_and_persists_validation(self):
         # This controlled fixture tests software behavior only; it is not evidence
@@ -175,8 +414,21 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertTrue(any(h["classification"] == "rediscovered_relationship"
                             and h["validation"]["held_out_median_relative_error"] < 0.02
                             for h in report["hypotheses"]))
+        self.assertTrue(any(
+            match["id"] == "newton-second-law"
+            for hypothesis in report["hypotheses"]
+            for match in hypothesis["known_law_matches"]
+        ))
         self.assertEqual(stored["dataset"]["sha256"], report["dataset"]["sha256"])
-        self.assertIn(report["experiment_plan"]["status"], ("proposed", "not_generated"))
+        self.assertEqual(report["experiment_plan"]["status"], "proposed")
+        self.assertTrue(report["experiment_plan"]["settings"])
+        self.assertFalse(any(
+            setting["measurement_performed"]
+            for setting in report["experiment_plan"]["settings"]
+        ))
+        markdown = render_markdown(report)
+        self.assertIn("Candidate separation: `no_competing_hypotheses`", markdown)
+        self.assertIn("- Set `", markdown)
 
     def test_mocked_source_run_labels_proposals_not_as_measurements(self):
         rng = np.random.default_rng(44)
@@ -188,6 +440,10 @@ class IntegratedResearchTests(unittest.TestCase):
             "source_type": "nasa_exoplanet_archive",
             "source": "controlled test fixture (not NASA data)", "url": "memory://test-fixture",
             "retrieved_at": "test", "rows": len(a), "records": ["simulated"],
+            "reported_uncertainties": {
+                key: [{"upper": value, "lower": value} for _ in range(len(a))]
+                for key, value in (("P", 0.01), ("a", 0.001), ("M", 0.01))
+            },
             "limitations": ["synthetic software test fixture"],
         }
 
@@ -204,6 +460,9 @@ class IntegratedResearchTests(unittest.TestCase):
                          "controlled test fixture (not NASA data)")
         self.assertEqual(report["dataset"]["snapshot"]["units"], {})
         self.assertFalse(report["validation"]["independent_dataset_validation"])
+        self.assertEqual(report["validation"]["measurement_uncertainty"]["status"],
+                         "diagnostic_only")
+        self.assertFalse(report["validation"]["measurement_uncertainty"]["used_for_fit_or_acceptance"])
         self.assertTrue(any(h["classification"] == "known_relationship"
                             for h in report["hypotheses"]))
         for setting in report["experiment_plan"].get("settings", []):

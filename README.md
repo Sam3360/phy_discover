@@ -131,6 +131,7 @@ phy-discover knowledge kepler
 phy-discover research start \
   --question "Does orbital period follow the two-body Kepler scaling?" \
   --field astrophysics --source nasa-exoplanets --out-dir research/
+phy-discover research search newton --field "classical mechanics"
 phy-discover research history
 phy-discover research show RUN_ID
 phy-discover research export RUN_ID --format json --out investigation.json
@@ -146,7 +147,9 @@ recorded and do not become evidence. For local data, pass `--dataset data.csv` a
 names and matching declared units; otherwise the catalog is context, not a match oracle.
 The exoplanet catalog is only a consistency check: semi-major-axis values may themselves be
 derived from period and stellar mass using Kepler's law, so this source cannot independently
-validate a Kepler relationship.
+validate a Kepler relationship. Available asymmetric catalog uncertainties are retained and used
+for an explicitly non-decisive first-order residual diagnostic; they are not yet used to weight
+fitting or accept/reject hypotheses.
 
 Each investigation records its configuration, dataset digest and provenance, sourced background,
 candidate classifications, train/validation/final-holdout metrics, limitations, and proposed
@@ -158,10 +161,27 @@ dataset or source explicitly. Continued runs are linked to their parent in resea
 When no data can be obtained, the result is **inconclusive** and names the missing evidence;
 it does not report a research gap or fabricate findings.
 
+The follow-up designer proposes settings only within the observed 10th–90th percentile range,
+then ranks them by relative spread between competing models' point predictions. It reports when
+screened models do not separate by at least 5%; the score is not a statistical power calculation and
+does not account for measurement uncertainty, instrument limits, cost, or safety. Review settings
+before performing an experiment, and treat every proposal as unperformed until measured.
+
 The bundled catalog is intentionally small, and a match against it is not a literature search.
 External references are pointers for researchers to review, not automatically verified claims.
-The NASA integration uses catalog parameters rather than raw measurements, does not propagate
-their reported uncertainties, and uses a documented negligible-companion-mass approximation.
+The gap screen tests sourced catalog models directly on the same held-out observations. A failed
+known model produces a testable follow-up question, not a claim of new physics. A candidate is
+called a possible model discrepancy only when it clears the holdout threshold and substantially
+improves held-out error over a matching catalogued model; otherwise it explicitly requires more
+evidence or literature review. These thresholds are heuristic, not calibrated probabilities or
+proof of a scientific gap.
+For failed catalog models, the report also screens training-split residuals for unadjusted rank
+association with variables omitted from that equation. These are exploratory leads without
+significance correction or causal interpretation and should be tested under controlled, independent
+conditions.
+The NASA integration uses catalog parameters rather than raw measurements, performs only a
+first-order uncertainty diagnostic (not uncertainty-weighted fitting or acceptance), and uses a
+documented negligible-companion-mass approximation.
 The research pipeline cannot establish causality or a new law of physics. See
 [`DEVELOPMENT_LOG.md`](DEVELOPMENT_LOG.md) for implemented scope and remaining limitations.
 
