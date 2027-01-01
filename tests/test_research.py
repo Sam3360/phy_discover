@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 import phy_discover as engine
+from examples.cern_dimuon_investigation import prepare_dataset as prepare_cern_dimuons
 from phy_research import (
     ArxivSearch,
     NasaExoplanetArchive,
@@ -34,6 +36,28 @@ class _Response:
 
 
 class KnowledgeBaseTests(unittest.TestCase):
+    def test_cern_example_records_raw_provenance_and_marks_derived_mass_dependent(self):
+        events = [
+            {"sample": "data", "nMuon": 2, "Muons": [
+                {"E": 5, "px": 3, "py": 0, "pz": 0, "charge": 1},
+                {"E": 5, "px": -3, "py": 0, "pz": 0, "charge": -1},
+            ]},
+            {"sample": "data", "nMuon": 2, "Muons": [
+                {"E": 5, "px": 3, "py": 0, "pz": 0, "charge": 1},
+                {"E": 5, "px": -3, "py": 0, "pz": 0, "charge": 1},
+            ]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data_0.json"
+            path.write_text(json.dumps(events), encoding="utf-8")
+            columns, provenance = prepare_cern_dimuons([path])
+
+        self.assertEqual(columns["M2"].tolist(), [100.0])
+        self.assertEqual(provenance["selected_opposite_charge_dimuons"], 1)
+        self.assertEqual(len(provenance["raw_files_sha256"]), 64)
+        self.assertFalse(provenance["independent_validation"])
+        self.assertIn("same total four-momentum", provenance["independence_reason"])
+
     def test_in_memory_database_is_supported(self):
         repo = ResearchRepository(":memory:")
         self.assertTrue(repo.search("ohm", "electromagnetism"))
@@ -43,6 +67,7 @@ class KnowledgeBaseTests(unittest.TestCase):
             repo = ResearchRepository(Path(directory) / "knowledge.sqlite3")
             claims = repo.search("kepler", "astrophysics")
             material = repo.search("stress", "materials and condensed matter physics")[0]
+            invariant_mass = repo.search("invariant mass", "particle physics")[0]
             with repo.connect() as db:
                 revisions = db.execute(
                     "SELECT count(*) FROM claim_versions WHERE claim_id='kepler-third-law'"
@@ -55,6 +80,9 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertIn("openstax.org", claim["source"]["url"])
         self.assertIn("G", claim["variables"])
         self.assertEqual(material["source"]["title"], "OpenStax University Physics Volume 1")
+        self.assertIn("M^2", invariant_mass["equation"])
+        self.assertEqual(invariant_mass["source"]["organization"], "University of Padua")
+        self.assertEqual(invariant_mass["source"]["type"], "course notebook")
         self.assertEqual(revisions, 1)
 
     def test_investigation_without_data_does_not_invent_a_gap_or_hypothesis(self):
@@ -337,12 +365,19 @@ class IntegratedResearchTests(unittest.TestCase):
         force[0] = np.nan
         data = {"F": force, "m": mass, "a": acceleration}
         units = {"F": "N", "m": "kg", "a": "m/s^2"}
+        provenance = {
+            "citation": "Controlled computational fixture; not a measurement source.",
+            "source_url": "https://example.invalid/synthetic-fixture",
+            "independent_validation": False,
+            "independence_reason": "the force values were computed from mass times acceleration",
+        }
 
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "research.sqlite3"
             first = run_investigation(
                 "Test Newtonian force scaling.", field="classical mechanics",
                 dataset=data, units=units, database=db, seed=7, outputs=["F"],
+                dataset_provenance=provenance,
             )
             second = continue_investigation(first["id"], database=db)
             repository = ResearchRepository(db)
@@ -354,7 +389,7 @@ class IntegratedResearchTests(unittest.TestCase):
                 "=", field="classical mechanics", limit=10
             )
             classification_search = repository.search_investigations(
-                "rediscovered_relationship", field="classical mechanics", limit=10
+                "known_relationship", field="classical mechanics", limit=10
             )
             wrong_field = repository.search_investigations(
                 "newton", field="thermodynamics", limit=10
@@ -368,6 +403,22 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(
             second["reproducibility"]["input_configuration"]["outputs"], ["F"]
         )
+        self.assertEqual(second["dataset"]["provenance"]["external_provenance"], provenance)
+        self.assertEqual(second["hypotheses"][0]["classification"], "known_relationship")
+        self.assertEqual(
+            second["validation"]["catalog_model_comparisons"][0]
+            ["independent_dataset_validation"], False
+        )
+        self.assertEqual(
+            second["validation"]["catalog_model_comparisons"][0]["classification"],
+            "known_relationship_consistency_only",
+        )
+        self.assertIn(
+            "not independent: the force values were computed",
+            second["hypotheses"][0]["validation"]["data_independence"],
+        )
+        self.assertEqual(second["gap"]["status"], "known_relation_consistency_only")
+        self.assertEqual(second["experiment_plan"]["status"], "blocked")
         self.assertEqual(next(row for row in history if row["run_id"] == second["id"])
                          ["parent_run_id"], first["id"])
         self.assertEqual(
@@ -477,6 +528,7 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(report["validation"]["measurement_uncertainty"]["status"],
                          "diagnostic_only")
         self.assertFalse(report["validation"]["measurement_uncertainty"]["used_for_fit_or_acceptance"])
+        self.assertEqual(report["experiment_plan"]["status"], "blocked")
         self.assertTrue(any(h["classification"] == "known_relationship"
                             for h in report["hypotheses"]))
         for setting in report["experiment_plan"].get("settings", []):

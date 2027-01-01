@@ -23,10 +23,13 @@
 - Preserved the existing CLI and added offline knowledge search plus research start, searchable
   history, show, export, and continue commands. Research starts can select response variables,
   persist that choice, and reuse it during continuation.
+- Added caller-supplied citation and independence metadata for local datasets; reports preserve it,
+  and data explicitly marked as derived produce consistency-only classifications. Experiment
+  design is blocked for evidence explicitly marked non-independent to avoid circular proposals.
 
 ### Verified
 
-- The full test suite passes: 27 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 28 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, and competing-model setting ranking. These are implementation tests, not
@@ -37,7 +40,7 @@
 - A live NASA retrieval attempt could not resolve the external endpoint in this environment. No
   actual NASA data or paper metadata were retrieved, and no empirical discovery is claimed.
 
-### Actual-data traceability probe (not the platform acceptance demonstration)
+### Actual-data workflow demonstration (consistency only; not the acceptance demonstration)
 
 - Used the pinned [University of Padua MAPD2021 data mirror](https://github.com/Mmiglio/MAPD2021/tree/df42c4f61b89e358e3033f355a96ca5c02f4838e/datasets/lecture2/dimuon)
   at commit `df42c4f61b89e358e3033f355a96ca5c02f4838e`. Its
@@ -51,11 +54,20 @@
   91.75 GeV, respectively. The 80–100 GeV window contained 1,873 selected events.
 - The raw ten-file content digest was
   `03be4e22283c4aafa961269ae8b21e9f2e7c035895fa78d11b9d6088afadf230`.
-- This was a descriptive external-data probe, not a result produced by the integrated research
-  CLI. The mirror does not identify a specific CERN record. The invariant mass is calculated
-  from the same four-momentum inputs, file partitions are not independent experiments, and no
-  background fit, detector-systematic analysis, or significance claim was performed. It is not
-  presented as new physics or as completion of the independent-data acceptance test.
+- Ran `examples/cern_dimuon_investigation.py` through the integrated investigation API, producing
+  saved Markdown/JSON reports and a reproducible snapshot of 9,887 selected events. The transformed
+  dataset digest is
+  `39283256ea5a50cc13ded0ff8a0396654efa66a7a8a4e0279cbfce28d5ade440`.
+- The sourced invariant-mass equation was dimensionally consistent and had zero held-out
+  prediction error, but the report correctly classified it as
+  `known_relation_consistency_only`: invariant mass was calculated from the same four-momentum
+  inputs, so this is not independent validation. A fitted alternative had 1.573% held-out relative
+  error but was only `promising_hypothesis`, not accepted as a discovery. Experiment design is
+  blocked for this non-independent dataset.
+- The mirror does not identify a specific CERN record. File partitions are not independent
+  experiments; no background fit, detector-systematic analysis, or significance claim was
+  performed. The demonstration is not presented as new physics or as completion of the
+  independent-data acceptance test.
 
 ### Remaining limitations
 
