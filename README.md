@@ -22,8 +22,9 @@ electromagnetism, optics, waves, fluids, quantum, relativity, astrophysics, nucl
 materials physics) with an architecture open to more fields. Scientific correctness takes
 priority over impressive-sounding autonomy: missing data gives an inconclusive result, and no
 result is a confirmed new law without independent evidence and expert review.
-`phy_discover` is completely separate from the Aether project and does not reuse its code or
-architecture.
+`phy_discover` remains a separate project from Aether. Its optional, local-API integration
+delegates explicitly requested spacetime theory computations without importing Aether code,
+sharing databases, or making Aether a required dependency.
 
 ## Autopilot: just run it
 
@@ -248,6 +249,94 @@ not claim to have performed an experiment.
 Project reports distinguish candidate equations, catalogue/observed data, simulations,
 proposed experiments, independent evidence, limitations, and the next useful investigation.
 An inconclusive project or blocked task is a valid result.
+
+### Optional Aether computational integration
+
+The optional adapter reuses Aether's existing authenticated local API for its registered
+static, spherically symmetric spacetime theory models. It delegates the `theory` operation
+(Aether's model checks and parameter studies) only when a computational task is explicitly
+configured. Aether also implements GWOSC strain analysis and candidate validation, but those
+operations need detector-strain files already registered in Aether; phy_discover does not
+copy datasets or route those operations.
+
+The adapter contract is `phy-discover-aether/v1` (the request/response field
+`protocol_version` is `"1"`). For example, the adapter normalizes a task to:
+
+```json
+{
+  "protocol_version": "1",
+  "request_id": "stable-sha256",
+  "source": "phy_discover",
+  "operation": "theory",
+  "question": "Study Schwarzschild spacetime parameter predictions",
+  "inputs": {"model": "schwarzschild", "values": [0.0]},
+  "parameters": {"rerun": false},
+  "constraints": {},
+  "provenance": {"project_id": "project-id", "task_id": "task-id"}
+}
+```
+
+phy_discover maps that envelope to Aether's existing local API (`GET /api/status`,
+`GET /api/models`, `POST /api/tasks` with `kind: theory`, then `GET /api/experiments`).
+The normalized response includes protocol and provider versions, the same request ID,
+persisted experiment reference, structured results, diagnostics, assumptions/limitations,
+and provenance. The request ID and source project/task IDs are persisted by phy_discover;
+the existing Aether API does not accept or persist this v1 envelope. This adapter currently
+supports Aether `0.2.x`; a provider API/schema change requires an explicit compatibility update.
+
+phy_discover has no Aether package dependency. Install and initialize Aether separately, then
+start its API and engine using a dedicated Aether home. For a manually managed home, keep
+autonomous archive scanning and literature lookup disabled unless desired:
+
+```bash
+python -m pip install aether-research
+aether --home aether-home init
+# In aether-home/config.toml set autonomous = false and literature = false if appropriate.
+aether --home aether-home serve
+# In a second terminal:
+aether --home aether-home start
+```
+
+Point phy_discover at that API and token file:
+
+```bash
+export PHY_DISCOVER_AETHER_HOME="$PWD/aether-home"
+phy-discover integrations aether status
+phy-discover integrations aether capabilities
+phy-discover integrations aether recent --db phy_research.sqlite3
+```
+
+The API defaults to `http://127.0.0.1:8765`; override it with
+`PHY_DISCOVER_AETHER_URL` (remote endpoints must use HTTPS). The token defaults to
+`<PHY_DISCOVER_AETHER_HOME>/data/api.token`; `PHY_DISCOVER_AETHER_TOKEN_FILE` overrides it.
+Set `PHY_DISCOVER_AETHER_ENABLED=false` to disable the adapter. Missing tokens, an offline
+API/engine, an unsupported Aether version, malformed results, and timeouts are reported
+explicitly. An Aether-dependent task fails with a recorded reason; other project tasks keep
+using phy_discover's existing engines.
+
+Attach a request only to a queued computational task, using a model shown by
+`integrations aether capabilities`, then resume the project:
+
+```bash
+phy-discover research project create \
+  --question "Study Schwarzschild spacetime parameter predictions" \
+  --field relativity --db phy_research.sqlite3
+phy-discover research project show PROJECT_ID --format json --db phy_research.sqlite3
+phy-discover research project delegate-aether PROJECT_ID TASK_ID \
+  --model schwarzschild --values 0
+phy-discover research project resume PROJECT_ID --db phy_research.sqlite3
+```
+
+Each request is recorded in phy_discover with its project/task IDs, stable request ID,
+operation, Aether version, execution status, Aether experiment reference, diagnostics,
+completion time, and SHA-256 of structured outputs. Aether retains its own full experiment
+and data. Aether model checks remain computational evidence; they do not count as held-out
+observational validation or independent experimental confirmation. phy_discover evaluates
+the task's own assertions and may leave the task inconclusive until the required validation
+exists. Repeated completed requests reuse the saved result rather than creating duplicate
+experiments. To explicitly repeat a provider experiment after a previous result, reattach the
+request with `--rerun`; this creates a distinct request ID and passes Aether's own explicit
+rerun option. Ordinary retries never request a provider rerun.
 
 ### Dataset discovery
 

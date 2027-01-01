@@ -1,5 +1,43 @@
 # Development log
 
+## Optional Aether integration milestone
+
+### Implemented
+
+- Added `phy_aether.py`, a standard-library client for Aether's authenticated local HTTP API.
+  The adapter validates a versioned request/response contract, checks Aether 0.2.x and its
+  model registry, and delegates only the registered `theory` operation.
+- Added explicit request metadata to phy_discover computational tasks, persistent Aether
+  execution records, request/result hashing, experiment references, diagnostics, and
+  provenance. A completed request is reused; a failed prior attempt is not silently retried.
+- Added `integrations aether status|capabilities|recent` and
+  `research project delegate-aether` CLI commands. Existing task execution remains unchanged
+  unless a request is explicitly attached.
+- Kept evidence computational, retained Aether's assumptions and limitations, and left
+  held-out validation and project completion decisions to phy_discover.
+
+### Capability boundary
+
+- Aether's theory API is suitable for the current project task model and is reused without
+  importing Aether internals or sharing databases.
+- Aether also implements GWOSC strain analysis, validation, convergence checks, and follow-up
+  operations. They are not routed here because their Aether-owned detector-strain inputs and
+  request model are not represented in phy_discover project tasks.
+- Aether itself was not changed; its current API provides version, model, queued-task, and
+  structured experiment-result endpoints. The API requires the Aether engine to be running
+  before delegation.
+
+### Verification
+
+- `python -m unittest discover -s tests -q`: 87 tests passed, 2 skipped.
+- Aether `python -m pytest -q`: 61 passed, 5 skipped; Aether's source tree was unchanged.
+- Real local end-to-end project-task execution: phy_discover delegated a Schwarzschild theory
+  request to Aether 0.2.0 over its authenticated API; Aether persisted experiment
+  `EXP-8a8cf7f221` with 6 checks and 1 parameter-study row. phy_discover validated and stored
+  the response, output SHA-256, Aether version, and project/task linkage. The task/project
+  correctly remained inconclusive because Aether's model checks are not held-out observational
+  validation. The execution used temporary local databases and required no external data access.
+
 ## Question-driven research project milestone
 
 ### Implemented

@@ -57,6 +57,7 @@ class ResearchTask:
     attempts: list[dict] = field(default_factory=list)
     result: dict = field(default_factory=dict)
     failure_reason: str | None = None
+    execution_request: dict | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -299,6 +300,7 @@ class ResearchProjectRepository:
                     satisfied_assertions_json TEXT NOT NULL DEFAULT '{}',
                     attempts_json TEXT NOT NULL DEFAULT '[]',
                     result_json TEXT NOT NULL DEFAULT '{}',
+                    execution_request_json TEXT NOT NULL DEFAULT '{}',
                     failure_reason TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -312,6 +314,34 @@ class ResearchProjectRepository:
                     ON research_tasks(project_id, status);
                 CREATE INDEX IF NOT EXISTS research_task_dependencies_dependency
                     ON research_task_dependencies(dependency_task_id);
+            """)
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(research_tasks)")
+            }
+            if "execution_request_json" not in columns:
+                db.execute(
+                    "ALTER TABLE research_tasks ADD COLUMN execution_request_json "
+                    "TEXT NOT NULL DEFAULT '{}'"
+                )
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS aether_executions (
+                    request_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    provider_version TEXT,
+                    request_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    experiment_id TEXT,
+                    response_json TEXT,
+                    diagnostics_json TEXT NOT NULL DEFAULT '[]',
+                    error TEXT,
+                    output_sha256 TEXT
+                );
+                CREATE INDEX IF NOT EXISTS aether_executions_task
+                    ON aether_executions(project_id, task_id);
             """)
 
     def create_project(self, question: str, field: str = "general",
@@ -436,6 +466,7 @@ class ResearchProjectRepository:
                 attempts=json.loads(row_task["attempts_json"] or "[]"),
                 result=json.loads(row_task["result_json"] or "{}"),
                 failure_reason=row_task["failure_reason"],
+                execution_request=json.loads(row_task["execution_request_json"] or "{}") or None,
                 created_at=row_task["created_at"],
                 updated_at=row_task["updated_at"],
             ))
@@ -615,6 +646,112 @@ class ResearchProjectRepository:
                 (status, result_json, satisfied_json, json.dumps(attempts),
                  failure_reason, _utc_now(), task_id),
             )
+
+    def set_execution_request(self, project_id: str, task_id: str, request: dict) -> None:
+        from phy_aether import validate_request
+
+        validate_request(request)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT task_type,status FROM research_tasks WHERE task_id=? AND project_id=?",
+                (task_id, project_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Research task {task_id} was not found in project {project_id}")
+            if row["task_type"] != "computational":
+                raise ValueError("Aether theory requests can only be attached to computational tasks")
+            if row["status"] not in ("queued", "inconclusive", "failed"):
+                raise ValueError(f"Cannot change the Aether request for a {row['status']} task")
+            db.execute(
+                """UPDATE research_tasks SET execution_request_json=?,status='queued',
+                   failure_reason=NULL,satisfied_assertions_json='{}',updated_at=? WHERE task_id=?""",
+                (json.dumps(_json_safe(request), sort_keys=True), _utc_now(), task_id),
+            )
+
+    def begin_aether_execution(self, request: dict) -> dict:
+        request_id = request["request_id"]
+        now = _utc_now()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM aether_executions WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row:
+                if row["status"] == "completed":
+                    return dict(row)
+                db.execute(
+                    "UPDATE aether_executions SET status='running',started_at=?,error=NULL "
+                    "WHERE request_id=?",
+                    (now, request_id),
+                )
+            else:
+                db.execute(
+                    """INSERT INTO aether_executions
+                       (request_id,project_id,task_id,operation,request_json,status,started_at)
+                       VALUES (?,?,?,?,?,'running',?)""",
+                    (request_id, request["provenance"]["project_id"],
+                     request["provenance"]["task_id"], request["operation"],
+                     json.dumps(_json_safe(request), sort_keys=True), now),
+                )
+        return self.get_aether_execution(request_id)
+
+    def finish_aether_execution(self, request: dict, response: dict) -> None:
+        import hashlib
+
+        results = response["results"]
+        output_sha256 = hashlib.sha256(
+            json.dumps(_json_safe(results), sort_keys=True, separators=(",", ":"), allow_nan=False)
+            .encode("utf-8")
+        ).hexdigest()
+        metadata = response["execution_metadata"]
+        with self.connect() as db:
+            db.execute(
+                """UPDATE aether_executions SET status='completed',provider_version=?,completed_at=?,
+                   experiment_id=?,response_json=?,diagnostics_json=?,output_sha256=?,error=NULL
+                   WHERE request_id=?""",
+                (response["provider_version"], metadata.get("completed_at") or _utc_now(),
+                 metadata["experiment_id"], json.dumps(_json_safe(response), sort_keys=True),
+                 json.dumps(_json_safe(response.get("diagnostics", [])), sort_keys=True),
+                 output_sha256, request["request_id"]),
+            )
+
+    def fail_aether_execution(self, request: dict, error: str, diagnostics=None) -> None:
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO aether_executions
+                   (request_id,project_id,task_id,operation,request_json,status,started_at,
+                    completed_at,diagnostics_json,error)
+                   VALUES (?,?,?,?,?,'failed',?,?,?,?)
+                   ON CONFLICT(request_id) DO UPDATE SET status='failed',completed_at=excluded.completed_at,
+                    diagnostics_json=excluded.diagnostics_json,error=excluded.error""",
+                (request["request_id"], request["provenance"]["project_id"],
+                 request["provenance"]["task_id"], request["operation"],
+                 json.dumps(_json_safe(request), sort_keys=True), _utc_now(), _utc_now(),
+                 json.dumps(_json_safe(diagnostics or []), sort_keys=True), error),
+            )
+
+    def get_aether_execution(self, request_id: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM aether_executions WHERE request_id=?", (request_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for key in ("request_json", "response_json", "diagnostics_json"):
+            result[key] = json.loads(result[key]) if result[key] else ([] if key == "diagnostics_json" else None)
+        return result
+
+    def recent_aether_executions(self, limit: int = 20) -> list[dict]:
+        if not 1 <= int(limit) <= 100:
+            raise ValueError("recent execution limit must be between 1 and 100")
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT request_id,project_id,task_id,operation,provider_version,status,
+                          started_at,completed_at,experiment_id,error,output_sha256
+                   FROM aether_executions ORDER BY started_at DESC LIMIT ?""",
+                (int(limit),),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def add_attempt_detail(self, task_id: str, detail: str):
         with self.connect() as db:
@@ -897,6 +1034,85 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
     }
 
 
+def _execute_aether_task(project: ResearchProject, task: ResearchTask,
+                         repository: ResearchProjectRepository, deadline: float) -> dict:
+    from phy_aether import AetherAdapter, AetherError, make_request, validate_request, validate_response
+
+    saved = task.execution_request or {}
+    request = make_request(
+        project.question,
+        saved.get("inputs", {}).get("model", ""),
+        saved.get("inputs", {}).get("values", []),
+        project.project_id,
+        task.task_id,
+        rerun=saved.get("parameters", {}).get("rerun", False),
+        rerun_key=saved.get("parameters", {}).get("rerun_key"),
+    )
+    validate_request(request)
+    if saved.get("request_id") != request["request_id"]:
+        raise AetherError("The saved Aether request changed; re-register it before execution")
+
+    previous = repository.get_aether_execution(request["request_id"])
+    try:
+        if previous and previous["status"] == "completed":
+            response = validate_response(previous["response_json"], request)
+        else:
+            repository.begin_aether_execution(request)
+            remaining = max(0.1, deadline - time.monotonic())
+            adapter = AetherAdapter(timeout=min(300.0, remaining))
+            response = adapter.execute(
+                request,
+                deadline=deadline,
+                rerun=bool(request.get("parameters", {}).get("rerun") and previous is None),
+            )
+            repository.finish_aether_execution(request, response)
+    except AetherError as exc:
+        repository.fail_aether_execution(request, str(exc), [str(exc)])
+        raise
+
+    checks = response["results"].get("checks", [])
+    study = response["results"].get("study", [])
+    return {
+        "provider": "aether",
+        "evidence_class": "computational",
+        "independent": False,
+        "question": project.question,
+        "parameters": {
+            "operation": "theory",
+            "model": request["inputs"]["model"],
+            "values": request["inputs"]["values"],
+            "assumptions": response["execution_metadata"].get("assumptions"),
+            "validity": response["execution_metadata"].get("validity"),
+        },
+        "outputs": study,
+        "analysis_complete": bool(study),
+        "validation_recorded": False,
+        "validation": {
+            "provider_checks": checks,
+            "heldout_validation_recorded": False,
+            "independent": False,
+            "note": (
+                "Aether's registered-model checks are computational checks, not held-out "
+                "observational validation or independent experimental confirmation."
+            ),
+        },
+        "limitations": response["limitations"],
+        "diagnostics": response["diagnostics"],
+        "aether_execution": {
+            "protocol_version": response["protocol_version"],
+            "request_id": response["request_id"],
+            "provider_version": response["provider_version"],
+            "operation": response["operation"],
+            "experiment_id": response["execution_metadata"]["experiment_id"],
+            "started_at": response["execution_metadata"].get("started_at"),
+            "completed_at": response["execution_metadata"].get("completed_at"),
+            "result_sha256": repository.get_aether_execution(request["request_id"])["output_sha256"],
+            "provenance": response["provenance"],
+            "execution_metadata": response["execution_metadata"],
+        },
+    }
+
+
 def _execute_simulation_task(project: ResearchProject, task: ResearchTask) -> dict:
     # The project system does not invent a model or simulated observations merely to
     # fill a section.  It waits for a validated model and explicit parameters.
@@ -960,6 +1176,8 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                          literature=True, arxiv_query=None, database="phy_research.sqlite3",
                          seed=42, resume=False) -> ResearchProject:
     global _active_database
+    from phy_aether import AetherError
+
     _active_database = database
     if not 1 <= int(max_cycles) <= 20:
         raise ValueError("max_cycles must be between 1 and 20")
@@ -1039,9 +1257,12 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                 )
                 sources = _merge_sources(sources, task_result.get("sources", []))
             elif task.task_type == "computational":
-                task_result = _execute_computational_task(
-                    project, task, discover, providers, dataset_cache_dir, seed, deadline
-                )
+                if task.execution_request:
+                    task_result = _execute_aether_task(project, task, repository, deadline)
+                else:
+                    task_result = _execute_computational_task(
+                        project, task, discover, providers, dataset_cache_dir, seed, deadline
+                    )
                 prior_results.update(task_result)
                 if task_result.get("dataset"):
                     evidence.append({
@@ -1051,6 +1272,14 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                         "evidence_class": task_result["dataset"].get("data_kind")
                         or task_result["dataset"].get("provenance", {}).get("data_kind"),
                         "independent": False,
+                    })
+                if task_result.get("aether_execution"):
+                    evidence.append({
+                        "evidence_class": "computational",
+                        "independent": False,
+                        "provider": "aether",
+                        "reference": task_result["aether_execution"],
+                        "limitations": task_result["limitations"],
                     })
             elif task.task_type == "simulation":
                 task_result = _execute_simulation_task(project, task)
@@ -1083,6 +1312,13 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
         except (OSError, ValueError, urllib.error.URLError, TimeoutError) as exc:
             repository.update_task(
                 task.task_id, "failed", result={"retryable": True, "error": str(exc)},
+                satisfied={item["id"]: False for item in task.required_assertions},
+                failure_reason=str(exc),
+            )
+        except AetherError as exc:
+            repository.update_task(
+                task.task_id, "failed",
+                result={"provider": "aether", "error": str(exc)},
                 satisfied={item["id"]: False for item in task.required_assertions},
                 failure_reason=str(exc),
             )
@@ -1222,6 +1458,11 @@ def render_project_markdown(project: ResearchProject) -> str:
             f"- Dependencies: {dependencies}",
             "- Completion criteria:",
         ])
+        if task.execution_request:
+            lines.append(
+                f"- Requested provider: `aether` (`{task.execution_request['operation']}`; "
+                f"model `{task.execution_request['inputs']['model']}`)"
+            )
         for item in task.required_assertions:
             state = "satisfied" if task.satisfied_assertions.get(item["id"]) else "not satisfied"
             lines.append(f"  - {item['description']} ({state})")
