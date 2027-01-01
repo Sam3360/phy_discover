@@ -233,11 +233,22 @@ phy-discover research project show PROJECT_ID --format json --out project.json
 phy-discover research project resume PROJECT_ID --max-cycles 5
 ```
 
-Projects are stored in SQLite and contain a structured question analysis, four typed task
-families (`research`, `computational`, `simulation`, and `experimental`), dependency edges,
+Projects are stored in SQLite and contain a structured question analysis, five typed task
+families (`research`, `computational`, `validation`, `simulation`, and `experimental`), dependency edges,
 completion assertions, attempts, outcomes, sources, evidence, and conclusion status. The
 autonomous loop is bounded by cycles and runtime, recovers interrupted tasks, blocks dependent
 tasks when evidence fails, and writes versioned Markdown and JSON reports.
+
+After a computational task persists serialized hypotheses, the project loop schedules a bounded
+falsification task. When dataset discovery is enabled, it searches for a structurally valid
+candidate distinct from the development source, checks for exact row overlap when comparable
+fingerprints exist, and evaluates saved equations without refitting. Provider provenance,
+contradictory outcomes, unavailable variables, and dataset-search failures are recorded in the
+project report. Non-overlap alone does not establish independence; evidence without explicit,
+traceable independent-source provenance remains unknown and cannot count as confirmation. When
+no suitable dataset is available, the task remains inconclusive and identifies the missing
+evidence rather than treating the project as validated. Transient provider failures can be
+retried when the project is resumed.
 
 ### Literature metadata discovery
 
