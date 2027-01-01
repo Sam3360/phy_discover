@@ -836,6 +836,137 @@ def _measurement_uncertainty_diagnostic(dataset, source_info):
     }
 
 
+def _align_measurement_uncertainties(dataset, uncertainty_columns):
+    if uncertainty_columns is None:
+        return None, None
+    if not isinstance(uncertainty_columns, dict) or not uncertainty_columns:
+        raise ValueError("measurement_uncertainties must be a non-empty object of 1-sigma arrays")
+    if isinstance(dataset, (list, tuple)) and len(dataset) == 1:
+        dataset = dataset[0]
+    if dataset is None or isinstance(dataset, (list, tuple)):
+        raise ValueError(
+            "measurement_uncertainties currently require one CSV file or one in-memory dataset"
+        )
+    if isinstance(dataset, (str, os.PathLike)):
+        table = engine._read_csv_table(os.fspath(dataset))
+    else:
+        table = engine._table_from(dataset)
+    numeric = {
+        name: np.asarray(values, dtype=float)
+        for name, values in table.items()
+        if np.asarray(values).dtype != object
+    }
+    if not numeric:
+        raise ValueError("measurement_uncertainties need numeric dataset columns")
+    lengths = {len(values) for values in numeric.values()}
+    if len(lengths) != 1 or any(values.ndim != 1 for values in numeric.values()):
+        raise ValueError("measurement_uncertainties require equal-length 1D dataset columns")
+    rows = next(iter(lengths))
+    coverage = {name: float(np.isfinite(values).mean()) for name, values in numeric.items()}
+    retained = {name: values for name, values in numeric.items() if coverage[name] > 0.5}
+    if not retained:
+        raise ValueError("No numeric dataset columns are sufficiently complete for alignment")
+    keep_rows = np.ones(rows, dtype=bool)
+    for values in retained.values():
+        keep_rows &= np.isfinite(values)
+
+    aligned, raw = {}, {}
+    for variable, raw_values in uncertainty_columns.items():
+        if variable not in retained:
+            raise ValueError(
+                f"uncertainty variable {variable!r} must match a retained numeric dataset column"
+            )
+        try:
+            values = np.asarray(raw_values, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"uncertainty values for {variable!r} must be numeric") from exc
+        if values.ndim != 1 or len(values) != rows:
+            raise ValueError(
+                f"uncertainty values for {variable!r} must align with the raw dataset rows"
+            )
+        if np.any(np.isinf(values)) or np.any(values[np.isfinite(values)] <= 0):
+            raise ValueError(
+                f"uncertainty values for {variable!r} must be positive and finite or missing"
+            )
+        raw[variable] = [
+            float(value) if np.isfinite(value) else None for value in values
+        ]
+        aligned[variable] = [
+            float(value) if np.isfinite(value) else None for value in values[keep_rows]
+        ]
+    return aligned, raw
+
+
+def _uncertainty_digest(uncertainties):
+    if uncertainties is None:
+        return None
+    payload = json.dumps(uncertainties, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _generic_measurement_uncertainty_diagnostic(entries, bundle, uncertainties):
+    if not uncertainties:
+        return {
+            "status": "unavailable",
+            "reason": "No per-observation response uncertainties were supplied.",
+            "used_for_fit_or_acceptance": False,
+        }
+    diagnostics = []
+    for entry in entries:
+        response = entry.rel.lhs_var()
+        if response not in uncertainties:
+            continue
+        if (entry.rel.lhs.kind != "m" or entry.rel.lhs.exps != {response: 1.0}):
+            diagnostics.append({
+                "relation": entry.rel.text(),
+                "response_variable": response,
+                "status": "unavailable",
+                "reason": "Only a directly measured response variable is supported.",
+            })
+            continue
+        sigma = np.asarray(uncertainties[response], dtype=float)
+        observed = entry.rel.lhs.eval(bundle.full.cols)
+        predicted = entry.rel.rhs_value(bundle.full.cols)
+        usable = np.isfinite(observed) & np.isfinite(predicted) & np.isfinite(sigma) & (sigma > 0)
+        if usable.sum() < 3:
+            diagnostics.append({
+                "relation": entry.rel.text(),
+                "response_variable": response,
+                "status": "unavailable",
+                "rows_with_uncertainties": int(usable.sum()),
+                "reason": "Fewer than three rows have positive, finite response uncertainties.",
+            })
+            continue
+        standardized = np.abs(observed[usable] - predicted[usable]) / sigma[usable]
+        diagnostics.append({
+            "relation": entry.rel.text(),
+            "response_variable": response,
+            "status": "diagnostic_only",
+            "rows_with_uncertainties": int(usable.sum()),
+            "median_absolute_standardized_residual": float(np.median(standardized)),
+            "fraction_within_one_sigma": float(np.mean(standardized <= 1)),
+            "fraction_within_two_sigma": float(np.mean(standardized <= 2)),
+        })
+    if not any(item["status"] == "diagnostic_only" for item in diagnostics):
+        return {
+            "status": "unavailable",
+            "reason": "No candidate had a usable uncertainty array for its response variable.",
+            "hypotheses": diagnostics,
+            "used_for_fit_or_acceptance": False,
+        }
+    return {
+        "status": "diagnostic_only",
+        "method": "absolute full-dataset response residual divided by supplied 1-sigma uncertainty",
+        "hypotheses": diagnostics,
+        "used_for_fit_or_acceptance": False,
+        "limitations": [
+            "The diagnostic uses the full dataset, including observations used for fitting; it is not independent validation.",
+            "Only response uncertainty is used; predictor uncertainty and covariances are not propagated.",
+            "No distributional calibration or goodness-of-fit probability is inferred.",
+        ],
+    }
+
+
 def _candidate_classification(entry, threshold):
     if entry.stats["test"] > threshold:
         return "rejected"
@@ -1047,7 +1178,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                       database="phy_research.sqlite3", memory=None, seed=42,
                       accept_err=0.02, arxiv_query=None, progress=None,
                       parent_run_id=None, inherited_provenance=None, outputs=None,
-                      dataset_provenance=None):
+                      dataset_provenance=None, measurement_uncertainties=None):
     """Execute a bounded evidence → discovery → validation → report workflow."""
     if not 0 < accept_err < 1:
         raise ValueError("accept_err must be between 0 and 1")
@@ -1069,6 +1200,12 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     if ("independence_reason" in dataset_provenance
             and not isinstance(dataset_provenance["independence_reason"], str)):
         raise ValueError("dataset_provenance.independence_reason must be a string")
+    if measurement_uncertainties is not None and source is not None:
+        raise ValueError("measurement_uncertainties are supported for local datasets, not external sources")
+    measurement_uncertainties, uncertainty_input = _align_measurement_uncertainties(
+        dataset, measurement_uncertainties
+    )
+    uncertainty_digest = _uncertainty_digest(uncertainty_input)
     memory_disabled = memory is False
     if memory_disabled:
         memory = None
@@ -1297,9 +1434,14 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                 "minimum_absolute_spearman_rho": 0.5,
             },
         })
-    uncertainty_diagnostic = _measurement_uncertainty_diagnostic(
-        dataset, source_info if nasa_data else None
-    )
+    if measurement_uncertainties is None:
+        uncertainty_diagnostic = _measurement_uncertainty_diagnostic(
+            dataset, source_info if nasa_data else None
+        )
+    else:
+        uncertainty_diagnostic = _generic_measurement_uncertainty_diagnostic(
+            result.entries, result.bundle, measurement_uncertainties
+        )
     hypotheses = [_hypothesis_dict(e, accept_err) for e in result.entries]
     for i, h in enumerate(hypotheses):
         h["validation"]["strategy"] = result.bundle.validation_strategy
@@ -1599,7 +1741,9 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                     "units": snapshot_units,
                     "rows": int(result.bundle.full.n), "experiments": int(result.bundle.full.n_exp),
                     "sha256": digest, "digest_scope": digest_scope,
-                    "snapshot": _column_snapshot(dataset, snapshot_units)},
+                    "snapshot": _column_snapshot(dataset, snapshot_units),
+                    "measurement_uncertainties": uncertainty_input,
+                    "measurement_uncertainties_sha256": uncertainty_digest},
         "literature_metadata": literature, "notes": notes, "events": events + [
             {"stage": "hypothesis_generation", "status": "complete",
              "detail": f"Discovery engine produced {len(hypotheses)} validation candidates."},
@@ -1615,7 +1759,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                                     "units": units, "outputs": outputs,
                                     "dataset_provenance": dataset_provenance,
                                     "memory_path": memory_path,
-                                    "memory_enabled": not memory_disabled},
+                                    "memory_enabled": not memory_disabled,
+                                    "measurement_uncertainties_sha256": uncertainty_digest},
         },
         "research_memory": {
             "path": memory_path,
@@ -1633,7 +1778,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         "limitations": [
             "Catalog claims are curated pointers; source pages and all scientific assumptions should be reviewed before use.",
             "The bundled equation catalog is small and is not a substitute for literature review.",
-            "The discovery engine does not weight fits or candidate acceptance by per-observation uncertainties; only the NASA Kepler diagnostic propagates them to a first-order residual check.",
+            "The discovery engine does not weight fits or candidate acceptance by per-observation uncertainties; supplied response uncertainties and NASA catalog uncertainties are report-only diagnostics.",
             "Residual association leads are unadjusted training-split screens without significance testing; they do not establish omitted-variable effects or causality.",
             "Catalog datasets are not necessarily raw observations and may contain selection/systematic effects.",
             "Candidate equations describe association, not causation or confirmed new physics.",
@@ -1648,7 +1793,7 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
 def continue_investigation(run_id, dataset=None, units=None, source=None,
                            database="phy_research.sqlite3", memory=None, seed=None,
                            accept_err=None, arxiv_query=None, progress=None, outputs=None,
-                           dataset_provenance=None):
+                           dataset_provenance=None, measurement_uncertainties=None):
     """Continue an unresolved run with new evidence or its verified saved input."""
     repo = ResearchRepository(database)
     previous = repo.get_investigation(run_id)
@@ -1691,6 +1836,10 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
             memory = input_configuration.get("memory_path")
     if outputs is None:
         outputs = configuration.get("input_configuration", {}).get("outputs")
+    if measurement_uncertainties is None and reuse_previous:
+        measurement_uncertainties = previous.get("dataset", {}).get(
+            "measurement_uncertainties"
+        )
     if (dataset_provenance is None and reuse_previous and inherited
             and inherited.get("external_provenance")):
         dataset_provenance = inherited["external_provenance"]
@@ -1703,6 +1852,7 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
         arxiv_query=arxiv_query, progress=progress,
         outputs=outputs,
         dataset_provenance=dataset_provenance,
+        measurement_uncertainties=measurement_uncertainties,
         parent_run_id=run_id, inherited_provenance=inherited,
     )
 
@@ -1763,12 +1913,36 @@ def render_markdown(report):
               "## Measurement uncertainty", ""]
     uncertainty = report.get("validation", {}).get("measurement_uncertainty", {})
     if uncertainty.get("status") == "diagnostic_only":
-        lines += [
-            f"- Median absolute standardized residual: "
-            f"{uncertainty['median_absolute_standardized_residual']:.3g}",
-            f"- Rows with reported uncertainties: {uncertainty['rows_with_uncertainties']}",
-            "- First-order diagnostic only; not used in fitting or candidate acceptance.",
-        ]
+        if "hypotheses" in uncertainty:
+            lines += [
+                f"- Method: {uncertainty.get('method', 'diagnostic only')}",
+                "- Full-dataset residual diagnostic; not used in fitting or candidate acceptance.",
+                "",
+                "| Relationship | Rows | Median | Within 1σ | Within 2σ |",
+                "|---|---:|---:|---:|---:|",
+            ]
+            for item in uncertainty["hypotheses"]:
+                if item.get("status") == "diagnostic_only":
+                    lines.append(
+                        f"| `{item['relation']}` | {item['rows_with_uncertainties']} | "
+                        f"{item['median_absolute_standardized_residual']:.3g} | "
+                        f"{item['fraction_within_one_sigma']:.3g} | "
+                        f"{item['fraction_within_two_sigma']:.3g} |"
+                    )
+                else:
+                    lines.append(
+                        f"| `{item['relation']}` | — | unavailable | — | — |"
+                    )
+            lines.extend(
+                f"- {limitation}" for limitation in uncertainty.get("limitations", [])
+            )
+        else:
+            lines += [
+                f"- Median absolute standardized residual: "
+                f"{uncertainty['median_absolute_standardized_residual']:.3g}",
+                f"- Rows with reported uncertainties: {uncertainty['rows_with_uncertainties']}",
+                "- First-order diagnostic only; not used in fitting or candidate acceptance.",
+            ]
     else:
         lines.append(
             f"- {uncertainty.get('reason', 'Per-observation uncertainties were unavailable.')}"
@@ -1840,6 +2014,8 @@ def main(argv=None):
     start.add_argument("--accept-error", type=float, default=0.02)
     start.add_argument("--outputs", nargs="+", help="measured response variable(s) to model")
     start.add_argument("--provenance", help="JSON file describing source citation and dataset independence")
+    start.add_argument("--uncertainties",
+                       help="JSON mapping response variables to aligned 1-sigma uncertainty arrays")
     history = actions.add_parser("history")
     history.add_argument("--db", default="phy_research.sqlite3")
     history.add_argument("--limit", type=int, default=20)
@@ -1872,6 +2048,8 @@ def main(argv=None):
     continuation.add_argument("--accept-error", type=float)
     continuation.add_argument("--outputs", nargs="+", help="response variables; defaults to the prior run setting")
     continuation.add_argument("--provenance", help="JSON file describing provenance for new evidence")
+    continuation.add_argument("--uncertainties",
+                              help="JSON mapping response variables to aligned 1-sigma uncertainty arrays")
     args = parser.parse_args(argv)
     repo = ResearchRepository(args.db)
 
@@ -1895,6 +2073,10 @@ def main(argv=None):
         units = json.loads(Path(args.units).read_text(encoding="utf-8")) if args.units else None
         dataset_provenance = (json.loads(Path(args.provenance).read_text(encoding="utf-8"))
                               if args.provenance else None)
+        measurement_uncertainties = (
+            json.loads(Path(args.uncertainties).read_text(encoding="utf-8"))
+            if args.uncertainties else None
+        )
         report = run_investigation(
             args.question, args.field, dataset=dataset, units=units, source=args.source,
             database=args.db, memory=False if args.no_memory else args.memory, seed=args.seed,
@@ -1902,6 +2084,7 @@ def main(argv=None):
             progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
             outputs=args.outputs,
             dataset_provenance=dataset_provenance,
+            measurement_uncertainties=measurement_uncertainties,
         )
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1918,6 +2101,10 @@ def main(argv=None):
         units = json.loads(Path(args.units).read_text(encoding="utf-8")) if args.units else None
         dataset_provenance = (json.loads(Path(args.provenance).read_text(encoding="utf-8"))
                               if args.provenance else None)
+        measurement_uncertainties = (
+            json.loads(Path(args.uncertainties).read_text(encoding="utf-8"))
+            if args.uncertainties else None
+        )
         try:
             report = continue_investigation(
                 args.run_id, dataset=args.dataset, units=units, source=args.source,
@@ -1926,6 +2113,7 @@ def main(argv=None):
                 progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
                 outputs=args.outputs,
                 dataset_provenance=dataset_provenance,
+                measurement_uncertainties=measurement_uncertainties,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))

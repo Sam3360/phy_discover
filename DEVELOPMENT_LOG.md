@@ -33,12 +33,16 @@
 - Added caller-supplied citation and independence metadata for local datasets; reports preserve it,
   and data explicitly marked as derived produce consistency-only classifications. Experiment
   design is blocked for evidence explicitly marked non-independent to avoid circular proposals.
+- Added local per-response 1-sigma input arrays with row validation and alignment to complete-case
+  data, saved values/digests for reproducibility and continuation, plus a full-dataset standardized
+  residual diagnostic. Explicitly diagnostic-only; it does not affect model fitting, hypothesis
+  selection, or acceptance and is not an independent goodness-of-fit test.
 - The pinned CMS dimuon example includes a reproducible descriptive SVG histogram with counts,
   binning, and an explicit caveat that the visualization is not a significance analysis.
 
 ### Verified
 
-- The full test suite passes: 31 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 33 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, provenance-aware memory reuse/commit safeguards, and competing-model
@@ -47,6 +51,10 @@
   is explicitly not called independent validation because semi-major-axis entries may be derived
   from the tested relationship. A controlled offline-cache fixture verifies stale-cache attribution;
   it does not represent actual NASA data.
+- Local uncertainty diagnostics are exercised with missing rows, continuation reuse, malformed
+  arrays, and a paired run verifying identical candidate classifications and validation metrics
+  with versus without supplied uncertainties; a CLI integration test verifies JSON input and
+  report persistence.
 - A live NASA retrieval attempt could not resolve the external endpoint in this environment. No
   actual NASA data or paper metadata were retrieved, and no empirical discovery is claimed.
 
