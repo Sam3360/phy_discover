@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 
 import phy_discover as engine
+import phy_datasets as datasets
 
 
 class RuntimeBudgetExhausted(RuntimeError):
@@ -1246,6 +1247,19 @@ def _atomic_write_text(path, text):
                 temp.unlink()
             except OSError:
                 pass
+
+
+def _default_dataset_cache_dir(database):
+    database = os.fspath(database)
+    if database == ":memory:":
+        return None
+    path = Path(database).expanduser()
+    return str(path.with_name(f"{path.stem}.dataset_cache").absolute())
+
+
+def default_dataset_registry(cache_dir=None):
+    """Built-in dataset discovery providers. Patch in tests to stay offline."""
+    return datasets.default_registry(cache_dir=cache_dir)
 
 
 def _default_memory_path(database, field):
@@ -2955,10 +2969,149 @@ def _find_remote_dataset_for_claim(claim, urls, exclude_urls=None, exclude_diges
     return None, errors, transient
 
 
+def _dataset_query_for_claim(claim, question):
+    relation = ResearchRepository.relation_for(claim)
+    variables = {}
+    if relation is not None:
+        for variable in relation.variables():
+            variables[variable] = claim["variables"].get(variable, {}).get("unit")
+    keywords = [claim.get("title"), claim.get("field"), question]
+    for definition in claim.get("variables", {}).values():
+        if definition.get("meaning"):
+            keywords.append(definition["meaning"])
+    return datasets.DatasetQuery(
+        question=question or claim.get("title", ""),
+        field=claim.get("field", "general"),
+        keywords=[str(item) for item in keywords if item],
+        variables=variables,
+        metadata={"claim_id": claim.get("id")},
+    )
+
+
+def _discover_claim_dataset(claim, question, task_kind, registry, cache_dir,
+                            exclude_digests=None, exclude_urls=None,
+                            exclude_dataset_ids=None, deadline=None):
+    """Search registered providers, assess candidates, fetch the best usable match."""
+    query = _dataset_query_for_claim(claim, question)
+    log = {
+        "query": {
+            "question": query.question, "field": query.field,
+            "keywords": query.keywords, "variables": query.variables,
+        },
+        "candidates": [], "errors": [], "selected": None,
+        "providers_queried": [],
+        "note": "Relevance scores are transparent heuristics, not scientific validation.",
+    }
+    if registry is None:
+        log["errors"].append({"provider_id": None, "error": "no dataset registry configured"})
+        return None, log, False
+    _check_deadline(deadline)
+    result = registry.search(query)
+    log["errors"] = list(result.get("errors", []))
+    log["providers_queried"] = sorted({
+        *(error.get("provider_id") for error in log["errors"] if error.get("provider_id")),
+        *(item["candidate"]["provider_id"] for item in result.get("candidates", [])),
+    })
+    transient = any(error.get("transient") for error in log["errors"])
+    excluded_ids = set(exclude_dataset_ids or ())
+    excluded_urls = set(exclude_urls or ())
+    excluded = set(exclude_digests or ())
+    relation = ResearchRepository.relation_for(claim)
+    for item in result.get("candidates", []):
+        candidate = item["candidate"]
+        assessment = item["assessment"]
+        entry = {
+            "provider_id": candidate["provider_id"],
+            "dataset_id": candidate["dataset_id"],
+            "title": candidate["title"],
+            "measurement_type": candidate.get("measurement_type"),
+            "decision": assessment["decision"],
+            "score": assessment["score"],
+            "reasons": list(assessment["reasons"]),
+            "warnings": list(assessment["warnings"]),
+            "missing_requirements": list(assessment["missing_requirements"]),
+        }
+        log["candidates"].append(entry)
+        if assessment["decision"] != "accepted":
+            continue
+        dataset_key = f"{candidate['provider_id']}:{candidate['dataset_id']}"
+        if dataset_key in excluded_ids or candidate["url"] in excluded_urls:
+            entry["decision"] = "rejected"
+            entry["missing_requirements"].append(
+                "dataset was already used by the parent investigation"
+            )
+            continue
+        _check_deadline(deadline)
+        try:
+            payload = registry.fetch(candidate, cache_dir=cache_dir)
+        except (datasets.DatasetSourceError, OSError, urllib.error.URLError,
+                TimeoutError, ValueError) as exc:
+            entry["decision"] = "rejected"
+            entry["missing_requirements"].append(f"retrieval failed: {exc}")
+            log["errors"].append({
+                "provider_id": candidate["provider_id"], "error": str(exc),
+                "transient": True,
+            })
+            transient = True
+            continue
+        validation = datasets.validate_payload(payload)
+        entry["structural_validation"] = validation
+        if not validation["ok"]:
+            entry["decision"] = "rejected"
+            entry["missing_requirements"].append(
+                "structural validation failed: " + "; ".join(validation["issues"])
+            )
+            continue
+        if payload.content_sha256 in excluded:
+            entry["decision"] = "rejected"
+            entry["missing_requirements"].append(
+                "content digest matches the parent dataset"
+            )
+            continue
+        lhs = relation.lhs_var() if relation is not None else None
+        outputs = [lhs] if relation is not None and relation.is_explicit() and lhs in payload.dataset else None
+        selection = {
+            "kind": "discovered_dataset",
+            "provider_id": candidate["provider_id"],
+            "dataset_id": candidate["dataset_id"],
+            "dataset_key": dataset_key,
+            "title": candidate["title"],
+            "url": payload.url,
+            "license": payload.license,
+            "attribution": payload.attribution,
+            "retrieved_at": payload.retrieved_at,
+            "content_sha256": payload.content_sha256,
+            "cache_hit": payload.cache_hit,
+            "cache_path": payload.cache_path,
+            "data_kind": payload.data_kind,
+            "units": dict(payload.units),
+            "outputs": outputs,
+            "dataset": payload.dataset,
+            "payload_limitations": list(payload.limitations),
+            "payload_extra": payload.extra,
+            "assessment": assessment,
+            "dataset_discovery": log,
+        }
+        entry["decision"] = "selected"
+        log["selected"] = {
+            "provider_id": candidate["provider_id"],
+            "dataset_id": candidate["dataset_id"],
+            "dataset_key": dataset_key,
+            "score": assessment["score"],
+            "content_sha256": payload.content_sha256,
+            "url": payload.url,
+            "data_kind": payload.data_kind,
+            "cache_hit": payload.cache_hit,
+        }
+        return selection, log, transient
+    return None, log, transient
+
+
 def _autonomous_selection(claim, data_directory, recursive, simulate_missing, seed,
                           task_kind="catalog_check", exclude_digests=None,
                           dataset_urls=None, exclude_urls=None, exclude_paths=None,
-                          deadline=None):
+                          deadline=None, question=None, discover=False, registry=None,
+                          cache_dir=None, exclude_dataset_ids=None):
     local = _find_local_dataset_for_claim(
         claim, data_directory, recursive, exclude_digests=exclude_digests,
         exclude_paths=exclude_paths, deadline=deadline,
@@ -2976,6 +3129,16 @@ def _autonomous_selection(claim, data_directory, recursive, simulate_missing, se
         if remote_errors:
             selection["remote_dataset_errors"] = remote_errors
         return selection
+    discovery_log = None
+    discovery_transient = False
+    if discover:
+        discovered, discovery_log, discovery_transient = _discover_claim_dataset(
+            claim, question or claim["title"], task_kind, registry, cache_dir,
+            exclude_digests=exclude_digests, exclude_urls=exclude_urls,
+            exclude_dataset_ids=exclude_dataset_ids, deadline=deadline,
+        )
+        if discovered:
+            return discovered
     if simulate_missing and task_kind == "catalog_check":
         synthetic = _simulate_claim_data(claim, seed)
         if synthetic is not None:
@@ -3015,11 +3178,16 @@ def _autonomous_selection(claim, data_directory, recursive, simulate_missing, se
         )
     if remote_errors:
         reason += " Remote dataset URL checks: " + "; ".join(remote_errors)
+    if discovery_log and discovery_log.get("errors"):
+        reason += " Dataset provider checks: " + "; ".join(
+            str(error.get("error")) for error in discovery_log["errors"]
+        )
     return {
         "kind": "missing_evidence",
         "reason": reason,
-        "retryable": bool(transient),
+        "retryable": bool(transient or discovery_transient),
         **({"remote_dataset_errors": remote_errors} if remote_errors else {}),
+        **({"dataset_discovery": discovery_log} if discovery_log else {}),
     }
 
 
@@ -3036,6 +3204,9 @@ def _public_selection(selection):
     elif public.get("kind") == "remote_csv" and dataset:
         first = next(iter(dataset.values()))
         public["remote_rows"] = int(len(first))
+    elif public.get("kind") == "discovered_dataset" and dataset:
+        public["rows"] = int(len(next(iter(dataset.values()))))
+        public["columns"] = sorted(dataset)
     return public
 
 
@@ -3107,6 +3278,8 @@ def _autonomous_outcome(claim, task, report, selection):
             selection.get("simulation") if selection.get("kind") == "simulated" else None
         ),
         "selection_kind": selection.get("kind"),
+        "dataset_provider": selection.get("provider_id"),
+        "dataset_discovery": selection.get("dataset_discovery"),
     }
 
 
@@ -3137,6 +3310,8 @@ def _autonomous_task_summary(task):
         "experiment_plan_status": outcome.get("experiment_plan_status"),
         "measurement_uncertainty_status": outcome.get("measurement_uncertainty_status"),
         "simulation": outcome.get("simulation"),
+        "dataset_provider": outcome.get("dataset_provider"),
+        "dataset_discovery": outcome.get("dataset_discovery"),
         "hypotheses": outcome.get("hypotheses", []),
         "catalog_models": outcome.get("catalog_models", []),
     }
@@ -3188,7 +3363,9 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                             data_directory=None, recursive=None, simulate_missing=None,
                             database="phy_research.sqlite3", memory=None, seed=42,
                             progress=None, resume_run_id=None, question=None,
-                            out_dir=None, max_follow_ups=3, dataset_urls=None):
+                            out_dir=None, max_follow_ups=3, dataset_urls=None,
+                            discover_datasets=None, dataset_cache_dir=None,
+                            dataset_registry=None):
     """Run a bounded, persistent queue of sourced-model investigations.
 
     Each invocation runs at most `max_cycles` tasks within `runtime_seconds`. Tasks,
@@ -3241,6 +3418,15 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             budget["dataset_urls"] = list(dict.fromkeys([
                 *(budget.get("dataset_urls") or []), *urls
             ]))
+        if discover_datasets is not None:
+            budget["discover_datasets"] = bool(discover_datasets)
+        budget.setdefault("discover_datasets", True)
+        if dataset_cache_dir is not None:
+            budget["dataset_cache_dir"] = (
+                str(Path(dataset_cache_dir).expanduser().resolve())
+                if str(dataset_cache_dir) else None
+            )
+        budget.setdefault("dataset_cache_dir", _default_dataset_cache_dir(database))
         repository.update_autonomous_budget(run_id, budget)
         previous_summary = run.get("summary") or {}
         invocations = int(previous_summary.get("invocations", 0)) + 1
@@ -3270,6 +3456,11 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             "question": question,
             "max_follow_ups": int(max_follow_ups),
             "dataset_urls": urls,
+            "discover_datasets": bool(discover_datasets) if discover_datasets is not None else True,
+            "dataset_cache_dir": (
+                str(Path(dataset_cache_dir).expanduser().resolve())
+                if dataset_cache_dir else _default_dataset_cache_dir(database)
+            ),
         }
         claims = repository.search(question or "", field=field, limit=100)
         if question and not claims:
@@ -3297,6 +3488,13 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
 
     deadline = time.monotonic() + float(budget["runtime_seconds_per_invocation"])
     max_tasks = int(budget["max_cycles_per_invocation"])
+    cache_dir = budget.get("dataset_cache_dir")
+    registry = None
+    if budget.get("discover_datasets", True):
+        registry = (
+            dataset_registry if dataset_registry is not None
+            else default_dataset_registry(cache_dir)
+        )
     summary = {
         "autonomous_run_id": run_id,
         "field": field,
@@ -3310,8 +3508,12 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
         "data_provenance_categories": {},
         "investigation_reports": [],
         "limitations": [
-            "Automatic remote retrieval is currently available only for the NASA exoplanet "
-            "catalog; other fields use unit-matched local CSVs or clearly labelled simulations.",
+            "Automatic retrieval uses unit-matched local CSVs, user-supplied HTTPS CSV URLs, "
+            "the built-in dataset discovery providers (USGS NWIS observed hydrology series and "
+            "the NASA Exoplanet Archive catalogue), and — only when enabled — clearly labelled "
+            "simulations. Provider coverage is limited to those registered adapters.",
+            "Dataset discovery relevance scores are transparent heuristics followed by structural "
+            "checks after download; they are not scientific validation or proof of independence.",
             "Simulated data are generated from the very catalog equation being assessed. They "
             "are software checks, not independent evidence for physical laws, and are disabled "
             "unless simulation is explicitly enabled.",
@@ -3395,6 +3597,7 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                 if task.get("parent_investigation_id") else None
             )
             exclude_digests, exclude_paths, exclude_urls = set(), set(), set()
+            exclude_dataset_ids = set()
             if parent_report:
                 parent_dataset = parent_report.get("dataset", {})
                 if parent_dataset.get("sha256"):
@@ -3406,6 +3609,8 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                     exclude_digests.add(external["content_sha256"])
                 if external.get("url"):
                     exclude_urls.add(external["url"])
+                if external.get("dataset_key"):
+                    exclude_dataset_ids.add(external["dataset_key"])
                 for path in external.get("source_files") or []:
                     if path:
                         exclude_paths.add(str(path))
@@ -3419,7 +3624,10 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                 task_kind=task_kind, exclude_digests=exclude_digests,
                 dataset_urls=budget.get("dataset_urls") or (),
                 exclude_urls=exclude_urls, exclude_paths=exclude_paths,
-                deadline=deadline,
+                deadline=deadline, question=task["question"],
+                discover=bool(budget.get("discover_datasets", True)),
+                registry=registry, cache_dir=cache_dir,
+                exclude_dataset_ids=exclude_dataset_ids,
             )
             stored_selection = _public_selection(selection)
         except RuntimeBudgetExhausted as exc:
@@ -3520,6 +3728,33 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                 "source_files_sha256": selection["content_sha256"],
                 "content_sha256": selection["content_sha256"],
             }
+        elif selection["kind"] == "discovered_dataset":
+            provenance = {
+                "citation": (
+                    f"Discovered dataset from {selection['provider_id']} "
+                    f"({selection['dataset_id']}): {selection['title']}"
+                ),
+                "data_kind": selection.get("data_kind", "user_provided_unclassified"),
+                "source_label": (
+                    f"{selection['provider_id']} dataset {selection['dataset_id']}"
+                ),
+                "url": selection["url"],
+                "retrieved_at": selection["retrieved_at"],
+                "source_files_sha256": selection["content_sha256"],
+                "content_sha256": selection["content_sha256"],
+                "dataset_key": selection["dataset_key"],
+                "provider_id": selection["provider_id"],
+                "dataset_id": selection["dataset_id"],
+                "license": selection.get("license"),
+                "attribution": selection.get("attribution"),
+                "limitations": list(selection.get("payload_limitations") or []),
+                "relevance_assessment": selection.get("assessment"),
+            }
+            if selection.get("data_kind") == "catalogue":
+                provenance["independent_validation"] = False
+                provenance["independence_reason"] = (
+                    "Catalogue values are not independent measurements."
+                )
         elif selection["kind"] == "missing_evidence":
             dataset = None
         try:
@@ -3711,6 +3946,36 @@ def render_autonomous_markdown(summary):
         if task.get("error"):
             retry_note = " (marked retryable)" if task.get("retryable") else ""
             lines.append(f"- Error{retry_note}: {task['error']}")
+        discovery = task.get("dataset_discovery") or {}
+        if discovery:
+            candidates = discovery.get("candidates") or []
+            errors = discovery.get("errors") or []
+            selected = discovery.get("selected")
+            if selected:
+                discovery_text = (
+                    f"selected `{selected.get('provider_id')}` dataset "
+                    f"`{selected.get('dataset_id')}` (heuristic score {selected.get('score')})"
+                )
+            else:
+                discovery_text = (
+                    f"no candidate selected among {len(candidates)} discovered candidate(s)"
+                )
+            if errors:
+                discovery_text += f"; {len(errors)} provider/search error(s)"
+            lines.append(f"- Dataset discovery: {discovery_text}")
+            for entry in candidates[:5]:
+                if entry.get("decision") == "selected":
+                    continue
+                missing = "; ".join(entry.get("missing_requirements") or [])
+                lines.append(
+                    f"  - `{entry.get('provider_id')}/{entry.get('dataset_id')}`: "
+                    f"{entry.get('decision')}"
+                    + (f" — {missing}" if missing else "")
+                )
+            for error in errors[:3]:
+                lines.append(
+                    f"  - Provider error `{error.get('provider_id')}`: {error.get('error')}"
+                )
         if task.get("simulation"):
             lines.append(
                 "- Simulation metadata: `"
@@ -4037,6 +4302,146 @@ def _read_knowledge_payload(path=None, url=None, limit=5_000_000):
     return document, imported_from, hashlib.sha256(payload).hexdigest()
 
 
+def run_dataset_command(args):
+    """CLI for provider listing, question-driven dataset search, and investigation."""
+    cache_dir = getattr(args, "cache_dir", None)
+    registry = default_dataset_registry(cache_dir=cache_dir)
+    if args.dataset_action == "providers":
+        print("Dataset providers (search and download use the public network):")
+        for item in registry.providers():
+            print(
+                f"- `{item['provider_id']}`: {item['label']} "
+                f"(minimum request interval {item['min_interval_seconds']} s)"
+            )
+        return 0
+    metadata = {}
+    if getattr(args, "state", None):
+        metadata["state_cd"] = args.state
+    query = datasets.DatasetQuery(
+        question=args.question, field=args.field, max_results=args.limit,
+        metadata=metadata,
+    )
+    result = registry.search(
+        query, providers=args.provider, limit=args.limit, require_variables=False
+    )
+    if args.json and args.dataset_action == "search":
+        print(json.dumps(_json_safe(result), indent=2, sort_keys=True, allow_nan=False))
+        return 0
+    print(f"Dataset discovery for question: {args.question}")
+    queried = sorted({
+        *(error.get("provider_id") for error in result["errors"] if error.get("provider_id")),
+        *(item["candidate"]["provider_id"] for item in result["candidates"]),
+    })
+    print(f"Field: {args.field}; providers queried: {', '.join(queried) or 'none'}")
+    print("Relevance scores are transparent heuristics, not scientific validation.")
+    if not result["candidates"]:
+        print("No dataset candidates were returned.")
+    for item in result["candidates"]:
+        candidate = item["candidate"]
+        assessment = item["assessment"]
+        site = f"{candidate['provider_id']} / {candidate['dataset_id']}"
+        print(f"\n- {site}: {candidate['title']}")
+        print(
+            f"  Decision: {assessment['decision']} "
+            f"(heuristic score {assessment['score']})"
+        )
+        variables = ", ".join(
+            f"{name} [{definition.get('unit')}]"
+            for name, definition in candidate["variables"].items()
+        )
+        print(f"  Variables: {variables}")
+        print(
+            f"  Measurement type: {candidate['measurement_type']}; "
+            f"reliability: {candidate['reliability']}; "
+            f"uncertainties: {candidate['has_uncertainties']}"
+        )
+        print(f"  Attribution: {candidate['attribution']}")
+        print(f"  Licence: {candidate['license']}")
+        print(f"  URL: {candidate['url']}")
+        for reason in assessment["reasons"]:
+            print(f"  + {reason}")
+        for warning in assessment["warnings"]:
+            print(f"  ! {warning}")
+        for missing in assessment["missing_requirements"]:
+            print(f"  - {missing}")
+    for error in result["errors"]:
+        print(f"Provider error ({error.get('provider_id')}): {error.get('error')}")
+    if args.dataset_action == "search":
+        return 0 if result["candidates"] else 2
+    accepted = [
+        item for item in result["candidates"]
+        if item["assessment"]["decision"] == "accepted"
+    ]
+    if not accepted:
+        print("\nNo suitable dataset was selected; no investigation was started.")
+        return 2
+    chosen = accepted[0]
+    candidate = chosen["candidate"]
+    try:
+        payload = registry.fetch(candidate, cache_dir=args.cache_dir)
+    except datasets.DatasetSourceError as exc:
+        print(f"\nDataset retrieval failed: {exc}")
+        return 2
+    validation = datasets.validate_payload(payload)
+    print(f"\nSelected dataset: {candidate['provider_id']} / {candidate['dataset_id']}")
+    print(f"Downloaded content SHA-256: {payload.content_sha256}")
+    print(
+        f"Retrieved at: {payload.retrieved_at}; cache hit: "
+        f"{str(payload.cache_hit).lower()}"
+    )
+    print(
+        f"Structural validation: {'ok' if validation['ok'] else 'failed'} "
+        f"(rows: {validation.get('rows')}, numeric columns: {validation.get('numeric_columns')})"
+    )
+    if not validation["ok"]:
+        for issue in validation["issues"]:
+            print(f"- {issue}")
+        print("The dataset failed structural validation; no investigation was started.")
+        return 2
+    provenance = {
+        "citation": (
+            f"Discovered dataset from {candidate['provider_id']} "
+            f"({candidate['dataset_id']}): {candidate['title']}"
+        ),
+        "data_kind": payload.data_kind,
+        "source_label": f"{candidate['provider_id']} dataset {candidate['dataset_id']}",
+        "url": payload.url,
+        "retrieved_at": payload.retrieved_at,
+        "source_files_sha256": payload.content_sha256,
+        "content_sha256": payload.content_sha256,
+        "dataset_key": f"{candidate['provider_id']}:{candidate['dataset_id']}",
+        "provider_id": candidate["provider_id"],
+        "dataset_id": candidate["dataset_id"],
+        "license": payload.license,
+        "attribution": payload.attribution,
+        "limitations": payload.limitations,
+        "relevance_assessment": chosen["assessment"],
+    }
+    if payload.data_kind == "catalogue":
+        provenance["independent_validation"] = False
+        provenance["independence_reason"] = (
+            "Catalogue values are not independent measurements."
+        )
+    report = run_investigation(
+        args.question, field=args.field, dataset=payload.dataset, units=payload.units,
+        database=args.db, memory=False if args.no_memory else None, seed=args.seed,
+        accept_err=args.accept_error, dataset_provenance=provenance,
+        progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
+    )
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_visualization_files(report, out_dir)
+    md_path = out_dir / f"phy_research_{report['id']}.md"
+    json_path = out_dir / f"phy_research_{report['id']}.json"
+    _atomic_write_text(md_path, render_markdown(report))
+    _atomic_write_text(
+        json_path, json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+    )
+    print(render_markdown(report))
+    print(f"\nSaved {md_path} and {json_path}; investigation id {report['id']}")
+    return 0 if report["status"] != "inconclusive" else 2
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="phy-discover-research")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -4051,6 +4456,37 @@ def main(argv=None):
     knowledge_import.add_argument("--import-json", help="import a phy-discover-knowledge/v1 JSON file")
     knowledge_import.add_argument("--import-url", help="fetch a phy-discover-knowledge/v1 JSON document over HTTPS")
     knowledge_import.add_argument("--export-json", help="export the local knowledge base to this JSON file")
+
+    dataset_parser = sub.add_parser(
+        "datasets", help="discover real scientific datasets from public providers"
+    )
+    dataset_actions = dataset_parser.add_subparsers(dest="dataset_action", required=True)
+    dataset_actions.add_parser("providers", help="list registered dataset providers")
+    dataset_search = dataset_actions.add_parser(
+        "search", help="search providers and explain candidate relevance"
+    )
+    dataset_search.add_argument("--question", required=True)
+    dataset_search.add_argument("--field", default="general")
+    dataset_search.add_argument("--provider", action="append", default=None)
+    dataset_search.add_argument("--limit", type=int, default=5)
+    dataset_search.add_argument("--state", help="optional US state code or name for USGS site search")
+    dataset_search.add_argument("--cache-dir", default="phy_dataset_cache")
+    dataset_search.add_argument("--json", action="store_true")
+    dataset_investigate = dataset_actions.add_parser(
+        "investigate", help="search, retrieve, validate, and investigate the best dataset"
+    )
+    dataset_investigate.add_argument("--question", required=True)
+    dataset_investigate.add_argument("--field", default="general")
+    dataset_investigate.add_argument("--provider", action="append", default=None)
+    dataset_investigate.add_argument("--limit", type=int, default=5)
+    dataset_investigate.add_argument("--state", help="optional US state code or name for USGS site search")
+    dataset_investigate.add_argument("--cache-dir", default="phy_dataset_cache")
+    dataset_investigate.add_argument("--db", default="phy_research.sqlite3")
+    dataset_investigate.add_argument("--out-dir", default=".")
+    dataset_investigate.add_argument("--seed", type=int, default=42)
+    dataset_investigate.add_argument("--accept-error", type=float, default=0.02)
+    dataset_investigate.add_argument("--no-memory", action="store_true")
+    dataset_investigate.add_argument("--json", action="store_true")
 
     research = sub.add_parser("research", help="start, inspect, export, or list investigations")
     actions = research.add_subparsers(dest="action", required=True)
@@ -4147,6 +4583,19 @@ def main(argv=None):
         "--dataset-url", dest="dataset_url", action="append", default=None,
         help="HTTPS CSV URL to retrieve and match against claim units (repeatable)",
     )
+    autonomous_discovery = autonomous.add_mutually_exclusive_group()
+    autonomous_discovery.add_argument(
+        "--discover", dest="discover", action="store_true", default=None,
+        help="search registered dataset providers for evidence (default for new runs)",
+    )
+    autonomous_discovery.add_argument(
+        "--no-discover", dest="discover", action="store_false",
+        help="disable automatic dataset-provider search",
+    )
+    autonomous.add_argument(
+        "--dataset-cache-dir",
+        help="directory for hash-verified dataset downloads (default beside the database)",
+    )
     autonomous_memory = autonomous.add_mutually_exclusive_group()
     autonomous_memory.add_argument("--memory", help="override the default field-specific memory file")
     autonomous_memory.add_argument("--no-memory", action="store_true",
@@ -4155,6 +4604,8 @@ def main(argv=None):
     autonomous.add_argument("--seed", type=int, default=42)
     autonomous.add_argument("--verbose", action="store_true", help="print stage progress")
     args = parser.parse_args(argv)
+    if args.command == "datasets":
+        return run_dataset_command(args)
     repo = ResearchRepository(args.db)
 
     if args.command == "knowledge":
@@ -4220,6 +4671,8 @@ def main(argv=None):
                 seed=args.seed, progress=progress, resume_run_id=args.resume,
                 question=args.question, out_dir=args.out_dir,
                 max_follow_ups=args.max_follow_ups, dataset_urls=args.dataset_url,
+                discover_datasets=args.discover,
+                dataset_cache_dir=args.dataset_cache_dir,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))

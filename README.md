@@ -209,6 +209,94 @@ experiment-plan status, and limitations. These autonomous runs are
 software workflows: they do not establish new physics, and simulated results remain labelled
 software checks.
 
+New runs also search the registered dataset discovery providers when local CSV and URL evidence
+are not available (`--no-discover` disables this; `--dataset-cache-dir` sets the download cache).
+Downloaded datasets are cached with a hash-verified content file, and the summary lists candidate
+decisions, rejection reasons, and provider errors. Follow-ups exclude the parent provider dataset
+key, URL, and content digest, so the same dataset is not reused as new evidence.
+
+### Dataset discovery
+
+The `datasets` commands implement a pluggable dataset discovery layer in `phy_datasets.py`.
+Provider-specific code is kept in adapters; the central workflow uses only the registry.
+
+```bash
+phy-discover datasets providers
+phy-discover datasets search \
+  --question "relationship between river discharge and gage height" \
+  --field "fluid mechanics" --provider usgs-nwis --state RI --limit 3
+phy-discover datasets investigate \
+  --question "relationship between river discharge and gage height" \
+  --field "fluid mechanics" --provider usgs-nwis --state RI --limit 1 \
+  --cache-dir dataset-cache/ --db phy_research.sqlite3 --out-dir research/
+phy-discover datasets search \
+  --question "exoplanet orbital period semi-major axis stellar mass" \
+  --field astrophysics --provider nasa-exoplanet-archive --json
+```
+
+`search` returns candidates with an explicit decision, a visible heuristic score, matched topic
+terms, variable/unit matches, quality notes, warnings, and missing requirements. `investigate`
+retrieves the best accepted candidate, validates its structure (row count, numeric columns,
+column lengths, declared units), records provenance and SHA-256, then runs the normal
+investigation workflow and writes Markdown/JSON/SVG reports. No dataset is selected when every
+candidate is rejected; no simulated data is substituted for missing real evidence.
+
+Built-in providers (all use public HTTPS endpoints, need no API key, and are rate limited):
+
+| Provider ID | Source | What is retrieved | Evidence class | Licence / attribution |
+|---|---|---|---|---|
+| `usgs-nwis` | USGS Water Services / NWIS | Active monitoring sites and recent instantaneous values (discharge, gage height, water temperature, precipitation) | `observed` (provisional) | USGS public domain; citation requested |
+| `nasa-exoplanet-archive` | NASA Exoplanet Archive TAP (`pscomppars`) | Catalogue period, semi-major axis, stellar mass | `catalogue` (non-independent, some values derived) | NASA public data; cite NASA Exoplanet Archive |
+
+USGS search needs a physical keyword such as `discharge`, `streamflow`, `gage height`,
+`water level`, `water temperature`, `precipitation`, or `rainfall`. If the question names no US
+state, the adapter uses Rhode Island (`RI`) as a documented bounded default so a live search does
+not request every site. Only one site and the most recent `P3D` period are fetched. Instantaneous
+values are provisional and carry no per-observation uncertainties; `elapsed_hours` is a derived
+time index, not a measurement. Time series can be strongly autocorrelated, so a fit with a small
+held-out error on one short series is not independent validation.
+
+NASA candidates declare `day`, `AU`, and `solar mass` units. They are rejected by variable/unit
+matching when a claim requires SI units, and catalogue rows are marked non-independent and cannot
+update discovery memory or design experiments. The existing direct `nasa-exoplanets` Kepler path
+is unchanged.
+
+Relevance assessment is deliberately modest: topic-term overlap, field match, exact variable
+name and unit compatibility, stated reliability, uncertainty availability, time coverage, spatial
+coverage, and warnings for catalogue or derived content. Scores are heuristics, not calibrated
+probabilities; an accepted candidate still fails if the downloaded dataset fails structural
+validation. Why a candidate was selected or rejected is stored in the report JSON and shown in
+the Markdown summary.
+
+Evidence classes remain strict: downloaded USGS rows are `observed` (provisional), NASA rows are
+`catalogue`, user-supplied URL/local CSVs stay `user_provided_unclassified`, and generated data
+is `simulated`. A downloaded dataset is never labelled independently validated only because it
+was downloaded. Raw response bytes are cached beside their URL, retrieval time, licence,
+attribution, and SHA-256; cache hits are hash-verified and a tampered cache entry is refetched.
+
+API status of other providers checked for this milestone:
+
+- **NOAA NCEI CDO API**: documented, but requests without a token return HTTP 400; it requires a
+  free API token. No adapter is included until token configuration and provider-specific rate
+  limits can be tested.
+- **CERN Open Data**: the records API is reachable, but a three-record metadata response was about
+  7.9 MB and record files are mostly ROOT/JSON/AOD formats rather than small unit-labelled tables.
+  Not integrated as a generic tabular adapter; the pinned dimuon example remains the supported
+  CERN path.
+- **NIST**: the RMM records API is reachable, but the tested query returned no records and the
+  service is a general publication/data catalogue without a verified unit-labelled tabular
+  endpoint. Not integrated.
+- **ESA**: the public Gaia TAP endpoint returned an HTML page instead of CSV for the tested query
+  in this environment; not verified or integrated.
+
+To add a provider, subclass `DatasetAdapter` in `phy_datasets.py`, implement `search`,
+`download`, and `parse`, then register an instance in `default_registry()`. Return a
+`DatasetCandidate` with honest measurement type, variables and units, licence, attribution, and
+metadata; return a `DatasetPayload` with parsed columns, units, raw bytes, SHA-256, and
+limitations. Search failures should raise `DatasetSourceError` (the registry records them per
+provider and continues with other providers). No new third-party dependency is required; the
+layer uses the standard library and NumPy.
+
 Knowledge imports use the versioned `phy-discover-knowledge/v1` JSON format and require source
 records with HTTPS URLs, organization, source type, and attribution metadata. Claims contain a
 field, equation, variable meanings/units, assumptions, applicability conditions, source ID, and

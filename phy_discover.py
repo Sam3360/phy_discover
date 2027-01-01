@@ -3999,7 +3999,7 @@ def autopilot(args, mem_path):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("knowledge", "research"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("knowledge", "research", "datasets"):
         from phy_research import main as research_main
         return research_main(sys.argv[1:])
     ap = argparse.ArgumentParser(
