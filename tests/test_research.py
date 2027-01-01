@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -24,6 +25,7 @@ from phy_research import (
     _residual_association_screen,
     continue_investigation,
     main,
+    _read_knowledge_payload,
     render_markdown,
     render_prediction_svg,
     run_investigation,
@@ -42,6 +44,15 @@ class _Response:
 
     def read(self, size=-1):
         return self.value[:size]
+
+
+class _UrlResponse(_Response):
+    def __init__(self, value, url):
+        super().__init__(value)
+        self.url = url
+
+    def geturl(self):
+        return self.url
 
 
 class KnowledgeBaseTests(unittest.TestCase):
@@ -103,6 +114,224 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertEqual(invariant_mass["source"]["organization"], "University of Padua")
         self.assertEqual(invariant_mass["source"]["type"], "course notebook")
         self.assertEqual(revisions, 1)
+
+    def test_imported_physics_knowledge_is_versioned_searchable_and_used_in_investigation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            repo = ResearchRepository(db)
+            existing = repo.export_knowledge()
+            ohm_source = next(
+                source for source in existing["sources"]
+                if source["url"].endswith("/10-2-ohms-law")
+            )
+            package = {
+                "schema": "phy-discover-knowledge/v1",
+                "sources": [ohm_source],
+                "claims": [{
+                    "id": "imported-ohms-law",
+                    "field": "electromagnetism",
+                    "title": "Imported Ohm law reference",
+                    "equation": "V = I R",
+                    "review_status": "reviewed",
+                    "variables": {
+                        "V": {"meaning": "potential difference", "unit": "V"},
+                        "I": {"meaning": "electric current", "unit": "A"},
+                        "R": {"meaning": "electrical resistance", "unit": "ohm"},
+                    },
+                    "assumptions": ["ohmic material or component"],
+                    "conditions": "Applies to an ohmic component under the stated conditions.",
+                    "relation": {
+                        "lhs": {"V": 1},
+                        "rhs": [{"coefficient": 1, "powers": {"I": 1, "R": 1}}],
+                    },
+                    "source_id": ohm_source["id"],
+                }],
+                "concepts": [
+                    {
+                        "id": "electric-current",
+                        "field": "electromagnetism",
+                        "title": "Electric current",
+                        "description": "Rate of charge transport through a circuit element.",
+                        "metadata": {"symbol": "I", "unit": "A"},
+                        "source_id": ohm_source["id"],
+                    },
+                    {
+                        "id": "electrical-resistance",
+                        "field": "electromagnetism",
+                        "title": "Electrical resistance",
+                        "description": "Proportionality between voltage and current for an ohmic element.",
+                        "metadata": {"symbol": "R", "unit": "ohm"},
+                        "source_id": ohm_source["id"],
+                    },
+                ],
+                "concept_relations": [{
+                    "from": "electric-current",
+                    "to": "electrical-resistance",
+                    "type": "related_to",
+                    "source_id": ohm_source["id"],
+                }],
+            }
+            serialized = json.dumps(package)
+            payload_path = Path(directory) / "knowledge.json"
+            payload_path.write_text(serialized, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main(["knowledge", "--import-json", str(payload_path), "--db", str(db)]),
+                    0,
+                )
+            package["claims"][0]["conditions"] += " Imported record revision."
+            package["concepts"][0]["description"] += " Imported record revision."
+            repo.import_knowledge(package, imported_from="revision-fixture")
+            self.assertEqual(
+                repo.concept_relations("electric-current")[0]["target"]["id"],
+                "electrical-resistance",
+            )
+            concept = repo.search_concepts("current", "electromagnetism")[0]
+            self.assertEqual(concept["source"]["url"], ohm_source["url"])
+            self.assertFalse(concept["source"]["metadata"]["scientific_content_reviewed"])
+            with repo.connect() as connection:
+                claim_version_count = connection.execute(
+                    "SELECT count(*) FROM claim_versions WHERE claim_id='imported-ohms-law'"
+                ).fetchone()[0]
+                concept_version_count = connection.execute(
+                    "SELECT count(*) FROM concept_versions WHERE concept_id='electric-current'"
+                ).fetchone()[0]
+            self.assertEqual(claim_version_count, 2)
+            self.assertEqual(concept_version_count, 2)
+
+            current = np.linspace(0.1, 2, 60)
+            report = run_investigation(
+                "How does electric current relate to resistance and voltage?",
+                field="electromagnetism",
+                dataset={"V": 12 * current, "I": current, "R": np.full(60, 12.0)},
+                units={"V": "V", "I": "A", "R": "ohm"},
+                outputs=["V"], database=db, memory=False, seed=18,
+            )
+            exported = Path(directory) / "export.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main(["knowledge", "--export-json", str(exported), "--db", str(db)]),
+                    0,
+                )
+            imported_claim_ids = {
+                claim["id"] for claim in repo.search("imported ohm", "electromagnetism")
+            }
+            imported_model_ids = {
+                model["id"] for model in report["validation"]["catalog_model_comparisons"]
+            }
+            report_concept_ids = {
+                concept["id"] for concept in report["background_concepts"]
+            }
+            current_concept = next(
+                concept for concept in report["background_concepts"]
+                if concept["id"] == "electric-current"
+            )
+            related_concepts = {
+                relation["target"]["id"] for relation in current_concept["relations"]
+            }
+            export_schema = json.loads(exported.read_text(encoding="utf-8"))["schema"]
+            backup = json.loads(exported.read_text(encoding="utf-8"))
+            restored_repository = ResearchRepository(Path(directory) / "restored.sqlite3")
+            restored_repository.import_knowledge(backup, imported_from="round-trip-test")
+            restored_import = next(
+                claim for claim in restored_repository.search("imported ohm")
+                if claim["id"] == "imported-ohms-law"
+            )
+
+        self.assertIn("imported-ohms-law", imported_claim_ids)
+        self.assertIn("imported-ohms-law", imported_model_ids)
+        self.assertIn("electric-current", report_concept_ids)
+        self.assertIn("electrical-resistance", related_concepts)
+        self.assertEqual(export_schema, "phy-discover-knowledge/v1")
+        self.assertEqual(restored_import["review_status"], "reviewed")
+
+    def test_knowledge_import_rejects_unattributed_claims_and_http_sources(self):
+        repository = ResearchRepository(":memory:")
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            repository.import_knowledge({
+                "schema": "phy-discover-knowledge/v1",
+                "sources": [{
+                    "id": "bad-source", "title": "untrusted", "url": "http://example.org",
+                    "organization": "unknown", "type": "web",
+                }],
+            })
+        with self.assertRaisesRegex(ValueError, "Unknown source"):
+            repository.import_knowledge({
+                "schema": "phy-discover-knowledge/v1",
+                "sources": [],
+                "claims": [{
+                    "id": "unattributed", "field": "general", "title": "Missing source",
+                    "equation": "x = y", "variables": {"x": {"meaning": "x", "unit": "1"}},
+                    "assumptions": [], "conditions": "none", "source_id": "missing",
+                }],
+            })
+        self.assertEqual(repository.search("missing source"), [])
+
+    def test_imported_unreviewed_claim_is_searchable_but_not_an_established_model(self):
+        repository = ResearchRepository(":memory:")
+        builtin = repository.export_knowledge()
+        source = next(item for item in builtin["sources"] if item["id"].startswith("openstax:"))
+        repository.import_knowledge({
+            "schema": "phy-discover-knowledge/v1",
+            "sources": [source],
+            "claims": [{
+                "id": "unreviewed-ohm-claim",
+                "field": "electromagnetism",
+                "title": "Unreviewed Ohm law entry",
+                "equation": "V = I R",
+                "variables": {
+                    "V": {"meaning": "voltage", "unit": "V"},
+                    "I": {"meaning": "current", "unit": "A"},
+                    "R": {"meaning": "resistance", "unit": "ohm"},
+                },
+                "assumptions": [],
+                "conditions": "Unreviewed import fixture.",
+                "relation": {
+                    "lhs": {"V": 1},
+                    "rhs": [{"coefficient": 1, "powers": {"I": 1, "R": 1}}],
+                },
+                "source_id": source["id"],
+            }],
+        })
+        claim = next(
+            item for item in repository.search("unreviewed ohm")
+            if item["id"] == "unreviewed-ohm-claim"
+        )
+
+        self.assertEqual(claim["review_status"], "unreviewed")
+        self.assertIsNone(repository.relation_for(claim))
+
+    def test_remote_knowledge_fetch_is_https_only_bounded_and_hashed(self):
+        from urllib.error import URLError
+
+        payload = json.dumps({
+            "schema": "phy-discover-knowledge/v1",
+            "sources": [], "claims": [], "concepts": [], "concept_relations": [],
+        }).encode("utf-8")
+        with patch(
+            "urllib.request.urlopen",
+            return_value=_UrlResponse(payload, "https://data.example/pack.json"),
+        ):
+            document, source_url, payload_hash = _read_knowledge_payload(
+                url="https://data.example/pack.json"
+            )
+        self.assertEqual(document["schema"], "phy-discover-knowledge/v1")
+        self.assertEqual(source_url, "https://data.example/pack.json")
+        self.assertEqual(payload_hash, hashlib.sha256(payload).hexdigest())
+
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            _read_knowledge_payload(url="http://data.example/pack.json")
+        with patch(
+            "urllib.request.urlopen",
+            return_value=_UrlResponse(payload, "http://data.example/redirected.json"),
+        ):
+            with self.assertRaisesRegex(ValueError, "redirected away from HTTPS"):
+                _read_knowledge_payload(url="https://data.example/pack.json")
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "oversized.json"
+                path.write_bytes(payload)
+                _read_knowledge_payload(path=path, limit=8)
 
     def test_investigation_without_data_does_not_invent_a_gap_or_hypothesis(self):
         with tempfile.TemporaryDirectory() as directory:

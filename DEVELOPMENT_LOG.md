@@ -6,6 +6,14 @@
 
 - Added an offline SQLite catalog of selected physics equations with source links, field,
   variables, units, assumptions, conditions, and versioned claim records.
+- Added a versioned JSON knowledge-pack import/export path for source-attributed equations,
+  concepts, and sourced concept relationships. Imports validate HTTPS provenance fields, equation
+  structure and foreign-key references, retain payload hashes/import metadata, and record claim and
+  concept revisions. Imported claims default to unreviewed and do not enter formula-engine
+  comparisons until explicitly marked reviewed; that designation remains a caller assertion.
+- Added searchable concept records and sourced concept links to investigation background; added
+  optional bounded HTTPS JSON retrieval plus offline local-file import/export commands. Content
+  and citations are not automatically fact-checked.
 - Added optional NASA Exoplanet Archive TAP retrieval and arXiv metadata retrieval. External
   results retain provenance; paper metadata is not treated as a reviewed scientific claim. NASA
   retrieval can explicitly reuse the latest locally saved successful dataset snapshot after a
@@ -53,7 +61,7 @@
 
 ### Verified
 
-- The full test suite passes: 35 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 39 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, provenance-aware memory reuse/commit safeguards, and competing-model
@@ -62,6 +70,12 @@
   is explicitly not called independent validation because semi-major-axis entries may be derived
   from the tested relationship. A controlled offline-cache fixture verifies stale-cache attribution;
   it does not represent actual NASA data.
+- The knowledge-pack CLI import/export and round-trip are tested with a source-attributed Ohm's law
+  entry. The imported reviewed claim is used as a catalog baseline in a known-equation investigation;
+  associated concepts and a cited graph edge appear in the report. An unreviewed imported claim is
+  searchable but excluded from established-model comparisons. Local/remote imports enforce the
+  versioned JSON shape, HTTPS-only URLs, redirect scheme, byte bounds, payload hashes, and source
+  attribution.
 - Local uncertainty diagnostics are exercised with missing rows, continuation reuse, malformed
   arrays, and a paired run verifying identical candidate classifications and validation metrics
   with versus without supplied uncertainties; a CLI integration test verifies JSON input and
@@ -110,13 +124,19 @@
 
 - The bundled equation catalog is small, manually curated, and not a literature-complete or
   automatically source-verified knowledge graph. arXiv integration retrieves metadata only.
+- External knowledge packs are source-attributed but not automatically checked against the cited
+  pages; setting a claim to reviewed is an explicit importer assertion. A live NIST endpoint lookup
+  could not resolve DNS in this environment, so no additional live NIST content was imported.
 - The discovery engine does not yet implement general uncertainty-weighted fitting, arbitrary
   differential-equation discovery, general SINDy, or broad Bayesian model selection.
 - Model-comparison and experiment-setting scores are heuristics, not calibrated probabilities,
   power calculations, or evidence that a research gap exists.
 - Experiment proposals are not instrument-aware, and no physical experiment has been run.
 - Autonomous investigations can be started and continued manually; there is no background
-  scheduler or durable unattended research queue.
+  scheduler or durable unattended research queue. Next autonomy milestone should be a bounded,
+  restartable investigation queue that composes existing source retrieval, local knowledge, data
+  analysis, fixed-model rechecks, and reports without treating simulations or repeated data as
+  independent experimental evidence.
 - General reports currently generate only observed-versus-predicted plots for up to three
   candidates; residual distributions, broader visualizations, and PDF output are unavailable.
   The pinned CMS example includes a separate descriptive histogram. Broad real-data benchmarks and the
