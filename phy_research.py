@@ -1,7 +1,8 @@
 """Local-first physics knowledge and reproducible research workflows.
 
-Scientific reference retrieval is deliberately metadata-only: a search result is
-not treated as evidence for a physical claim until a person reviews its source.
+Scientific reference retrieval retains explicit metadata, abstract, and full-text
+status: a search result is not treated as evidence for a physical claim until a
+person reviews its source.
 """
 from __future__ import annotations
 
@@ -30,7 +31,13 @@ import numpy as np
 
 import phy_discover as engine
 import phy_datasets as datasets
-from phy_literature import search_literature
+from phy_literature import (
+    analyze_literature,
+    inspect_paper,
+    retrieve_arxiv_source,
+    search_literature,
+)
+from phy_knowledge import check_equation, identify_knowledge_gaps
 
 
 class RuntimeBudgetExhausted(RuntimeError):
@@ -75,8 +82,8 @@ _DEFAULT_LAWS = (
         "conditions": "For a negligible secondary mass, M + m is approximated by M.",
         "source_title": "OpenStax University Physics Volume 1, Kepler's Laws of Planetary Motion",
         "source_url": "https://openstax.org/books/university-physics-volume-1/pages/13-4-keplers-laws-of-planetary-motion",
-        "relation": {"lhs": {"P": 1}, "rhs": [{"coefficient": 2 * math.pi / math.sqrt(6.67430e-11),
-                                                     "powers": {"a": 1.5, "M": -0.5}}]},
+        "relation": {"lhs": {"P": 2}, "rhs": [{"coefficient": 4 * math.pi ** 2,
+                                                     "powers": {"a": 3, "G": -1, "M": -1}}]},
     },
     {
         "id": "ideal-gas-law",
@@ -163,8 +170,8 @@ _DEFAULT_LAWS = (
         "source_title": "OpenStax University Physics Volume 2, Electric Charge and Coulomb's Law",
         "source_url": "https://openstax.org/details/books/university-physics-volume-2",
         "relation": {"lhs": {"F": 1},
-                     "rhs": [{"coefficient": 8.9875517923e9,
-                              "powers": {"q1": 1, "q2": 1, "r": -2}}]},
+                     "rhs": [{"coefficient": 1,
+                              "powers": {"k_e": 1, "q1": 1, "q2": 1, "r": -2}}]},
     },
     {
         "id": "snells-law",
@@ -215,7 +222,7 @@ _DEFAULT_LAWS = (
         "source_title": "OpenStax University Physics Volume 3",
         "source_url": "https://openstax.org/details/books/university-physics-volume-3",
         "relation": {"lhs": {"E0": 1},
-                     "rhs": [{"coefficient": 8.9875517873681764e16, "powers": {"m": 1}}]},
+                     "rhs": [{"coefficient": 1, "powers": {"m": 1, "c": 2}}]},
     },
     {
         "id": "four-momentum-invariant-mass",
@@ -4461,6 +4468,31 @@ def main(argv=None):
     )
     knowledge.add_argument("--concepts", action="store_true",
                            help="include sourced concepts and their attributed relations")
+    knowledge.add_argument("--check-equations", action="store_true",
+                           help="run dimensional and unit checks on matched knowledge entries")
+    knowledge.add_argument("--constraints", action="store_true",
+                           help="show assumptions and applicability constraints for matched entries")
+    knowledge.add_argument("--json", action="store_true",
+                           help="emit machine-readable matched entries and checks")
+
+    literature_parser = sub.add_parser(
+        "literature", help="search and inspect scientific literature retrieval status",
+    )
+    literature_actions = literature_parser.add_subparsers(dest="literature_action", required=True)
+    literature_search = literature_actions.add_parser("search", help="search metadata and abstracts")
+    literature_search.add_argument("query")
+    literature_search.add_argument("--providers", nargs="+",
+                                   choices=["arxiv", "crossref", "openalex"],
+                                   default=["arxiv", "crossref", "openalex"])
+    literature_search.add_argument("--limit", type=int, default=5)
+    literature_search.add_argument("--json", action="store_true")
+    literature_search.add_argument("--cache-dir", default=None)
+    literature_inspect = literature_actions.add_parser("inspect", help="inspect one retrieved paper")
+    literature_inspect.add_argument("identifier")
+    literature_inspect.add_argument("--provider", choices=["arxiv", "crossref", "openalex"],
+                                    default="arxiv")
+    literature_inspect.add_argument("--retrieve-arxiv-source", action="store_true")
+    literature_inspect.add_argument("--json", action="store_true")
     knowledge_import = knowledge.add_mutually_exclusive_group()
     knowledge_import.add_argument("--import-json", help="import a phy-discover-knowledge/v1 JSON file")
     knowledge_import.add_argument("--import-url", help="fetch a phy-discover-knowledge/v1 JSON document over HTTPS")
@@ -4796,6 +4828,71 @@ def main(argv=None):
 
     if args.command == "datasets":
         return run_dataset_command(args)
+    if args.command == "literature":
+        if args.literature_action == "search":
+            try:
+                result = search_literature(
+                    args.query,
+                    max_results=args.limit,
+                    providers=args.providers,
+                    cache_dir=args.cache_dir,
+                )
+            except (OSError, ValueError) as exc:
+                parser.error(f"Could not search literature: {exc}")
+            if args.json:
+                print(json.dumps(analyze_literature(result["papers"]), indent=2, sort_keys=True))
+            else:
+                for paper in analyze_literature(result["papers"]):
+                    print(
+                        f"{paper.get('title')} [{paper.get('content_status')}] "
+                        f"- {paper.get('url')}"
+                    )
+                    if paper.get("abstract_claims"):
+                        print("  abstract claims:")
+                        for claim in paper["abstract_claims"][:5]:
+                            print(f"    [{claim['claim_type']}] {claim['text']}")
+                for error in result["errors"]:
+                    print(f"{error['provider']} unavailable: {error['error']}")
+            return 0
+
+        if args.literature_action == "inspect":
+            result = search_literature(
+                args.identifier,
+                max_results=10,
+                providers=[args.provider],
+            )
+            paper = next(
+                (
+                    item for item in result["papers"]
+                    if args.identifier.lower() in (
+                        str(item.get("primary_id") or "").lower(),
+                        str((item.get("identifiers") or {}).get("doi") or "").lower(),
+                        str((item.get("identifiers") or {}).get("arxiv") or "").lower(),
+                        str(item.get("title") or "").lower(),
+                    )
+                ),
+                result["papers"][0] if result["papers"] else None,
+            )
+            if paper is None:
+                output = {
+                    "identifier": args.identifier,
+                    "status": "not_found",
+                    "provider_errors": result["errors"],
+                }
+                if args.json:
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                else:
+                    print(f"Paper not found: {args.identifier}")
+                return 2
+            inspected = inspect_paper(
+                paper,
+                retrieve_arxiv_source=args.retrieve_arxiv_source,
+            )
+            if args.json:
+                print(json.dumps(inspected, indent=2, sort_keys=True))
+            else:
+                print(json.dumps(inspected, indent=2, sort_keys=True))
+            return 0
     repo = ResearchRepository(args.db)
 
     if args.command == "research" and args.action in ("question", "project"):
@@ -5031,6 +5128,24 @@ def main(argv=None):
         claims = repo.search(args.query, args.field)
         for claim in claims:
             _print_claim(claim)
+        if args.check_equations or args.constraints:
+            for claim in claims:
+                if args.check_equations:
+                    check = check_equation(claim)
+                    if args.json:
+                        print(json.dumps(check, indent=2, sort_keys=True))
+                    else:
+                        print(
+                            f"Constraint check {claim['id']}: {check['overall_status']}"
+                        )
+                        for item in check["checks"]:
+                            print(f"  {item['name']}: {item['status']} — {item['detail']}")
+                if args.constraints:
+                    print(
+                        f"Constraints {claim['id']}: "
+                        f"assumptions={claim['assumptions']}; "
+                        f"conditions={claim['conditions']}"
+                    )
         if args.concepts:
             concepts = repo.search_concepts(args.query, args.field)
             for concept in concepts:

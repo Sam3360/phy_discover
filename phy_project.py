@@ -36,6 +36,11 @@ from phy_research import (
     run_investigation,
 )
 from phy_literature import search_literature
+from phy_knowledge import (
+    build_physics_hypothesis_basis,
+    check_equation,
+    identify_knowledge_gaps,
+)
 
 
 TASK_TYPES = ("research", "computational", "validation", "simulation", "experimental")
@@ -1068,11 +1073,13 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
             metadata = search_literature(
                 arxiv_query or project.question,
                 max_results=5,
+                cache_dir="phy_literature_cache",
             )
             for paper in metadata.get("papers", []):
                 url = paper.get("url")
                 if url and url not in seen_urls:
                     seen_urls.add(url)
+                    content_status = paper.get("content_status", "metadata_only")
                     sources.append({
                         "title": paper.get("title"),
                         "url": url,
@@ -1081,10 +1088,11 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
                         "scientific_content_reviewed": paper.get(
                             "scientific_content_reviewed", False
                         ),
-                        "content_type": "literature_metadata_only",
+                        "content_type": f"literature_{content_status}",
                         "provider": paper.get("source"),
                         "identifiers": paper.get("identifiers", {}),
                         "abstract_available": bool(paper.get("abstract")),
+                        "abstract_claims": paper.get("abstract_claims", []),
                         "limitations": [
                             "Metadata and abstract retrieval is not a scientific paper review.",
                         ],
@@ -1094,6 +1102,17 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
 
     knowledge_complete = True
     literature_metadata = metadata if literature and "metadata" in locals() else None
+    constraint_checks = [check_equation(claim) for claim in claims]
+    gap_assessment = identify_knowledge_gaps(
+        project.question,
+        literature_metadata,
+        claims,
+    )
+    hypothesis_basis = build_physics_hypothesis_basis(
+        project.question,
+        literature_metadata,
+        claims,
+    )
     return {
         "knowledge_search_complete": knowledge_complete,
         "sources_recorded": bool(sources),
@@ -1109,6 +1128,9 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
         "sources": sources,
         "literature_metadata_attempted": bool(literature),
         "literature_metadata": literature_metadata,
+        "constraint_checks": constraint_checks,
+        "research_gap_assessment": gap_assessment,
+        "physics_hypothesis_basis": hypothesis_basis,
         "coverage_limitations": [
             "Local knowledge and arXiv metadata searches are not a complete literature review.",
         ],
@@ -2494,8 +2516,66 @@ def render_project_markdown(project: ResearchProject) -> str:
                 lines.append(
                     "  - Literature metadata only; the paper and its claims were not reviewed."
                 )
+            elif source.get("content_type") in (
+                "literature_abstract_only",
+                "literature_full_text_extracted",
+            ):
+                lines.append(
+                    f"  - Retrieved content level: `{source.get('content_type')}`; "
+                    "full-paper review must not be inferred beyond the recorded extraction."
+                )
     else:
         lines.append("- No sourced knowledge or literature metadata was recorded.")
+
+    constraint_checks = []
+    gap_assessment = None
+    hypothesis_basis = None
+    for task in project.tasks:
+        if isinstance(task.result, dict):
+            constraint_checks.extend(task.result.get("constraint_checks", []) or [])
+            gap_assessment = task.result.get("research_gap_assessment") or gap_assessment
+            hypothesis_basis = task.result.get("physics_hypothesis_basis") or hypothesis_basis
+    lines += ["", "## Established physics and constraints"]
+    if constraint_checks:
+        for check in constraint_checks:
+            lines.append(
+                f"- `{check.get('entry_id')}`: overall `{check.get('overall_status')}`"
+            )
+            for item in check.get("checks", []):
+                lines.append(
+                    f"  - {item['name']}: `{item['status']}` — {item['detail']}"
+                )
+    else:
+        lines.append("- No machine-readable established-physics constraints were retrieved.")
+    lines += ["", "## Research-gap assessment"]
+    if gap_assessment:
+        lines.append(
+            f"- Novelty status: `{gap_assessment.get('novelty_status', 'provisional')}`"
+        )
+        for item in gap_assessment.get("potential_research_opportunities", []):
+            lines.append(f"- {item.get('classification')}: {item.get('basis')}")
+        for limitation in gap_assessment.get("limitations", []):
+            lines.append(f"- Limitation: {limitation}")
+    else:
+        lines.append("- No research-gap assessment was completed.")
+
+    lines += ["", "## Physics-informed hypothesis basis"]
+    if hypothesis_basis:
+        conclusion = hypothesis_basis.get("conclusion", {})
+        lines.append(f"- Conclusion: `{conclusion.get('status', 'unknown')}` — {conclusion.get('detail', '')}")
+        if hypothesis_basis.get("hypotheses"):
+            for hypothesis in hypothesis_basis["hypotheses"]:
+                lines.append(
+                    f"- Established candidate `{hypothesis.get('claim_id')}`: "
+                    f"{hypothesis.get('equation')} — {hypothesis.get('prediction')}"
+                )
+                lines.append(
+                    f"  - Falsification condition: {hypothesis.get('falsification_condition')}"
+                )
+        else:
+            lines.append("- No unsupported or newly invented hypothesis was generated.")
+    else:
+        lines.append("- No physics-informed hypothesis basis was generated.")
 
     lines += ["", "## Datasets and evidence"]
     if project.evidence:
