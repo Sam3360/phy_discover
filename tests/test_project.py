@@ -24,6 +24,19 @@ from phy_datasets import DatasetPayload
 
 
 class ResearchProjectTests(unittest.TestCase):
+    def test_unfamiliar_question_generates_structured_quantities(self):
+        analysis = analyse_question(
+            "How does crystal defect density affect thermal conductivity?",
+            field="general",
+        )
+        self.assertIn("crystal defect density", analysis["measurable_variables"][0]["name"]
+                      if analysis["measurable_variables"] else "")
+        self.assertEqual(analysis["candidate_independent_variables"],
+                         ["crystal defect density"])
+        self.assertEqual(analysis["candidate_dependent_variables"],
+                         ["thermal conductivity"])
+        self.assertTrue(analysis["ambiguities"])
+
     def test_question_analysis_is_structured_and_does_not_invent_units(self):
         analysis = analyse_question(
             "Investigate the relationship between an unknown signal and time",

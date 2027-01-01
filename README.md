@@ -198,6 +198,36 @@ It retrieves the Kepler third-law entry, performs explicit constraint checks, at
 literature and NASA provider retrieval, and reports unavailable stages without fabricating
 observations or a scientific discovery.
 
+### Scientific inference and autonomous experimentation
+
+The project workflow now records generic parameter fitting, covariance and confidence
+information, identifiability, leave-one-out stability, AIC/BIC model comparison,
+deterministic cross-validation, normal-approximation posterior summaries, robustness and
+discriminating-observation rankings. These are reusable data-driven screens; they do not
+turn a numerical fit into proof of a physical law.
+
+```bash
+phy-discover research project create --question "How does crystal defect density affect thermal conductivity?"
+phy-discover research project question --question "How does voltage depend on current and resistance?" \
+  --dataset ohm.csv --units ohm_units.json --provenance provenance.json --no-discover
+phy-discover research project inference PROJECT_ID --db phy_research.sqlite3 --json
+```
+
+Inference records are persisted in SQLite, attached to project tasks and included in
+Markdown/JSON reports. Unknown independence, correlated uncertainty, unavailable covariance
+and simulated or computational evidence remain explicitly unknown or non-independent.
+
+The integrated demonstration exercises unfamiliar questions and a live provider probe:
+
+```bash
+python examples/autonomous_inference_demo.py
+```
+
+The two synthetic demonstrations cover voltage/current/resistance fitting and
+defect-density/thermal-conductivity model comparison. The USGS provider stage attempts real
+catalog access and reports network or candidate-availability limitations without substituting
+synthetic data for observations.
+
 ### Autonomous research runs
 
 `research autonomous` creates or resumes a persistent SQLite-backed queue of investigations

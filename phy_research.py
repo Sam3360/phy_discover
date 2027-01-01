@@ -4730,6 +4730,13 @@ def main(argv=None):
     project_show.add_argument("--db", default="phy_research.sqlite3")
     project_show.add_argument("--format", choices=["md", "json"], default="md")
     project_show.add_argument("--out")
+    project_inference = project_actions.add_parser(
+        "inference", help="inspect persisted parameter, uncertainty, model and experiment inference"
+    )
+    project_inference.add_argument("project_id")
+    project_inference.add_argument("--db", default="phy_research.sqlite3")
+    project_inference.add_argument("--limit", type=int, default=20)
+    project_inference.add_argument("--json", action="store_true")
     project_resume = project_actions.add_parser("resume", help="resume a saved project")
     project_resume.add_argument("project_id")
     project_resume.add_argument("--provider", action="append", default=None)
@@ -5054,6 +5061,33 @@ def main(argv=None):
                 f"\nSaved {reports['markdown']} and {reports['json']}; "
                 f"project id {project.project_id}"
             )
+            return 0
+
+        if args.project_action == "inference":
+            project = project_repo.get_project(args.project_id)
+            if project is None:
+                parser.error(f"Research project not found: {args.project_id}")
+            history = project_repo.inference_history(args.project_id, args.limit)
+            content = {
+                "project_id": args.project_id,
+                "scientific_conclusion": project.conclusion.get("scientific_conclusion", {}),
+                "inference_history": history,
+            }
+            if args.json:
+                print(json.dumps(content, indent=2, sort_keys=True))
+            else:
+                print(f"Scientific inference for project {args.project_id}")
+                print(
+                    "Conclusion: "
+                    f"{content['scientific_conclusion'].get('classification', 'not_testable')}"
+                )
+                for item in history:
+                    print(
+                        f"- {item['inference_id']} [{item['inference_type']}] "
+                        f"{item['record'].get('status', 'unknown')}"
+                    )
+                    if item["record"].get("best_by_AIC"):
+                        print(f"  Best AIC model: {item['record']['best_by_AIC']}")
             return 0
 
         if args.project_action == "show":
