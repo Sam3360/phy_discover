@@ -13,7 +13,8 @@
   and JSON exports.
 - Connected its persistent law/falsification memory to research runs by default, with a
   field-specific local JSON file beside the investigation database; continuation reuses the saved
-  memory path, and explicitly dependent data cannot write candidate laws into that memory.
+  memory path, `--no-memory` disables persistence, and explicitly dependent data cannot write
+  candidate laws into that memory.
 - Added direct held-out checks of compatible catalog equations, cautious model-mismatch questions,
   training-split-only unadjusted residual-association leads for omitted variables, local
   known-equation matching, and specific follow-up questions that name screened variables without

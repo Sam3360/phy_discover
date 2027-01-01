@@ -457,6 +457,7 @@ class IntegratedResearchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             baseline_db = Path(directory) / "baseline.sqlite3"
             dependent_db = Path(directory) / "dependent.sqlite3"
+            disabled_db = Path(directory) / "disabled.sqlite3"
             baseline = run_investigation(
                 "Check a synthetic response relation.", field="general",
                 dataset=data, outputs=["Y"], database=baseline_db,
@@ -470,9 +471,15 @@ class IntegratedResearchTests(unittest.TestCase):
                 },
                 database=dependent_db,
             )
+            disabled = run_investigation(
+                "Check a synthetic response relation.", field="general",
+                dataset=data, outputs=["Y"], database=disabled_db, memory=False,
+            )
             continued = continue_investigation(baseline["id"], database=baseline_db)
+            continued_disabled = continue_investigation(disabled["id"], database=disabled_db)
             self.assertTrue(Path(baseline["research_memory"]["path"]).exists())
             self.assertFalse(Path(dependent["research_memory"]["path"]).exists())
+            self.assertFalse(Path(disabled_db.parent / "disabled.general.memory.json").exists())
 
         baseline_hypothesis = next(
             item for item in baseline["hypotheses"] if item["relation"] == "Y = 2*X + 3*Z"
@@ -488,6 +495,10 @@ class IntegratedResearchTests(unittest.TestCase):
         self.assertEqual(
             continued["research_memory"]["path"], baseline["research_memory"]["path"]
         )
+        self.assertIsNone(disabled["research_memory"]["path"])
+        self.assertFalse(disabled["research_memory"]["updated"])
+        self.assertIsNone(continued_disabled["research_memory"]["path"])
+        self.assertFalse(continued_disabled["research_memory"]["updated"])
 
     def test_continuation_rejects_a_modified_original_file(self):
         rng = np.random.default_rng(2160)

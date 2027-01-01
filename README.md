@@ -172,8 +172,8 @@ dataset or source explicitly. Continued runs are linked to their parent in resea
 Unless `--memory` is supplied, the formula engine keeps a field-specific memory JSON file beside
 the research database and reuses it on continuation; `--memory` overrides that path. Runs marked
 non-independent do not write candidate laws into this memory, preventing derived-data fits from
-polluting later investigations. An in-memory SQLite database does not create an automatic memory
-file.
+polluting later investigations. Use `--no-memory` to disable persistence for a run and its
+continuations. An in-memory SQLite database does not create an automatic memory file.
 When no data can be obtained, the result is **inconclusive** and names the missing evidence;
 it does not report a research gap or fabricate findings.
 

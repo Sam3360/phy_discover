@@ -1047,7 +1047,10 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
     if ("independence_reason" in dataset_provenance
             and not isinstance(dataset_provenance["independence_reason"], str)):
         raise ValueError("dataset_provenance.independence_reason must be a string")
-    if memory is None:
+    memory_disabled = memory is False
+    if memory_disabled:
+        memory = None
+    elif memory is None:
         memory = _default_memory_path(database, field)
     memory_path = (
         memory.path if isinstance(memory, engine.Memory)
@@ -1134,11 +1137,16 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                                 "input_configuration": {"question": question, "field": field,
                                                         "units": units, "outputs": outputs,
                                                         "dataset_provenance": dataset_provenance,
-                                                        "memory_path": memory_path}},
+                                                        "memory_path": memory_path,
+                                                        "memory_enabled": not memory_disabled}},
             "research_memory": {
                 "path": memory_path,
                 "updated": False,
-                "reason": "No empirical dataset was available.",
+                "reason": (
+                    "Persistent discovery memory was disabled for this run."
+                    if memory_disabled else
+                    "No empirical dataset was available."
+                ),
             },
             "limitations": ["No data were analyzed; no research gap or physical finding is asserted."],
         }
@@ -1555,12 +1563,15 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "input_configuration": {"question": question, "field": field, "source": source,
                                     "units": units, "outputs": outputs,
                                     "dataset_provenance": dataset_provenance,
-                                    "memory_path": memory_path},
+                                    "memory_path": memory_path,
+                                    "memory_enabled": not memory_disabled},
         },
         "research_memory": {
             "path": memory_path,
-            "updated": bool(memory_path and not non_independent_data),
+            "updated": bool(memory_path and not memory_disabled and not non_independent_data),
             "reason": (
+                "Persistent discovery memory was disabled for this run."
+                if memory_disabled else
                 "Findings from explicitly non-independent evidence are not committed to discovery memory."
                 if non_independent_data else
                 "Validated discoveries and falsifications are persisted by the formula engine."
@@ -1622,7 +1633,11 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
     configuration = previous.get("reproducibility", {})
     validation = previous.get("validation", {})
     if memory is None:
-        memory = configuration.get("input_configuration", {}).get("memory_path")
+        input_configuration = configuration.get("input_configuration", {})
+        if input_configuration.get("memory_enabled") is False:
+            memory = False
+        else:
+            memory = input_configuration.get("memory_path")
     if outputs is None:
         outputs = configuration.get("input_configuration", {}).get("outputs")
     if (dataset_provenance is None and reuse_previous and inherited
@@ -1765,7 +1780,10 @@ def main(argv=None):
     start.add_argument("--source", choices=["nasa-exoplanets"])
     start.add_argument("--arxiv-query")
     start.add_argument("--db", default="phy_research.sqlite3")
-    start.add_argument("--memory")
+    start_memory = start.add_mutually_exclusive_group()
+    start_memory.add_argument("--memory", help="override the default field-specific memory file")
+    start_memory.add_argument("--no-memory", action="store_true",
+                              help="disable persistent formula-engine memory")
     start.add_argument("--out-dir", default=".")
     start.add_argument("--seed", type=int, default=42)
     start.add_argument("--accept-error", type=float, default=0.02)
@@ -1794,7 +1812,10 @@ def main(argv=None):
     continuation.add_argument("--source", choices=["nasa-exoplanets"])
     continuation.add_argument("--arxiv-query")
     continuation.add_argument("--db", default="phy_research.sqlite3")
-    continuation.add_argument("--memory")
+    continuation_memory = continuation.add_mutually_exclusive_group()
+    continuation_memory.add_argument("--memory", help="override the saved/default memory file")
+    continuation_memory.add_argument("--no-memory", action="store_true",
+                                     help="disable persistent formula-engine memory")
     continuation.add_argument("--out-dir", default=".")
     continuation.add_argument("--seed", type=int)
     continuation.add_argument("--accept-error", type=float)
@@ -1825,7 +1846,7 @@ def main(argv=None):
                               if args.provenance else None)
         report = run_investigation(
             args.question, args.field, dataset=dataset, units=units, source=args.source,
-            database=args.db, memory=args.memory, seed=args.seed,
+            database=args.db, memory=False if args.no_memory else args.memory, seed=args.seed,
             accept_err=args.accept_error, arxiv_query=args.arxiv_query,
             progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
             outputs=args.outputs,
@@ -1849,7 +1870,7 @@ def main(argv=None):
         try:
             report = continue_investigation(
                 args.run_id, dataset=args.dataset, units=units, source=args.source,
-                database=args.db, memory=args.memory, seed=args.seed,
+                database=args.db, memory=False if args.no_memory else args.memory, seed=args.seed,
                 accept_err=args.accept_error, arxiv_query=args.arxiv_query,
                 progress=lambda stage, detail: print(f"[{stage}] {detail}", flush=True),
                 outputs=args.outputs,
