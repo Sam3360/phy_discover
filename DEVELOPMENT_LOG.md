@@ -13,7 +13,8 @@
   and JSON exports.
 - Added direct held-out checks of compatible catalog equations, cautious model-mismatch questions,
   training-split-only unadjusted residual-association leads for omitted variables, local
-  known-equation matching, and explicit limits on claims of novelty.
+  known-equation matching, and specific follow-up questions that name screened variables without
+  presenting association as causality or evidence of new physics.
 - Added proposed follow-up settings that stay within observed central input ranges, rank competing
   point predictions by relative spread using a disclosed 5% screening threshold, and disclose when
   candidates are not separated. Proposals are unperformed and do not account for measurement

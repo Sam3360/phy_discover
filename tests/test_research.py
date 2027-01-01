@@ -294,6 +294,7 @@ class IntegratedResearchTests(unittest.TestCase):
         )
         self.assertIn("not evidence of new physics", report["gap"]["summary"])
         self.assertIn("independently collected repeat", report["gap"]["testable_question"])
+        self.assertIn("T", report["gap"]["testable_question"])
 
     def test_investigation_continues_from_its_saved_snapshot(self):
         rng = np.random.default_rng(216)

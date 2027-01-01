@@ -1199,6 +1199,11 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                        if math.isfinite(model["held_out_error"])]
     known_model_failures = [model for model in known_baselines
                             if model["held_out_error"] > accept_err]
+    model_failure_leads = sorted({
+        lead["variable"]
+        for model in known_model_failures
+        for lead in model["residual_association_leads"]
+    })
     model_discrepancies = []
     for entry, hypothesis in zip(result.entries, hypotheses):
         if (hypothesis["classification"] != "supported_candidate"
@@ -1236,6 +1241,15 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             ],
         }
     elif model_discrepancies and not nasa_data:
+        discrepancy_leads = sorted({
+            lead["variable"]
+            for item in model_discrepancies
+            for lead in item["residual_association_leads"]
+        })
+        lead_clause = (
+            f" and residual co-variation with {', '.join(discrepancy_leads)}"
+            if discrepancy_leads else ""
+        )
         gap = {
             "status": "candidate_model_discrepancy",
             "summary": "A supported candidate substantially improves held-out error over a locally catalogued model; this is a model-discrepancy signal, not a discovery or literature-gap claim.",
@@ -1244,8 +1258,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             "evidence": model_discrepancies,
             "why_it_matters": "The established model may omit variables or conditions relevant to this dataset.",
             "testable_question": (
-                "Does the improvement and any training-split residual association persist in a "
-                "separately collected experiment under controlled conditions?"
+                f"Does the improvement{lead_clause} persist in a separately collected "
+                "experiment under controlled conditions?"
             ),
             "confidence": {
                 "level": "low",
@@ -1272,8 +1286,12 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             ],
             "why_it_matters": "The data may lie outside the equation's assumptions or expose an unmodeled effect.",
             "testable_question": (
-                "Do residuals from the known equation co-vary with any flagged variables in a "
-                "controlled, independently collected repeat after checking its assumptions and calibration?"
+                "After checking the model assumptions and calibration, do residuals from the "
+                f"known equation co-vary with {', '.join(model_failure_leads)} in a controlled, "
+                "independently collected repeat?"
+                if model_failure_leads else
+                "Do residuals persist in a controlled, independently collected repeat after "
+                "checking model assumptions and calibration?"
             ),
             "confidence": {
                 "level": "low",
