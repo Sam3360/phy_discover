@@ -9,6 +9,22 @@ Python's standard library.
 base or an autonomous scientific authority. A result labelled `NOVEL` has not matched
 equations supplied by the caller; it has **not** been checked against the scientific literature.
 
+## Project direction
+
+`phy_discover` is an independent computational-physics research and discovery project. Its
+long-term goal is a bounded, scientifically cautious, autonomous computational physics
+laboratory that can start from a physics field or question, consult local sourced knowledge and
+literature metadata, identify concrete research gaps, locate and retrieve suitable data, generate
+and test competing hypotheses, run mathematical analyses and clearly separated simulations,
+preserve its work across sessions, and choose justified follow-up investigations with minimal
+user intervention. It is intended to cover general physics (mechanics, thermodynamics,
+electromagnetism, optics, waves, fluids, quantum, relativity, astrophysics, nuclear, and
+materials physics) with an architecture open to more fields. Scientific correctness takes
+priority over impressive-sounding autonomy: missing data gives an inconclusive result, and no
+result is a confirmed new law without independent evidence and expert review.
+`phy_discover` is completely separate from the Aether project and does not reuse its code or
+architecture.
+
 ## Autopilot: just run it
 
 ```bash
@@ -147,7 +163,43 @@ phy-discover research history
 phy-discover research show RUN_ID
 phy-discover research export RUN_ID --format json --out investigation.json
 phy-discover research continue RUN_ID --source nasa-exoplanets
+phy-discover research autonomous --field "classical mechanics" --data-dir data/ --out-dir research/
 ```
+
+### Autonomous research runs
+
+`research autonomous` creates or resumes a persistent SQLite-backed queue of investigations
+based on reviewed, machine-readable local knowledge claims. Each task selects evidence in this
+order: unit-compatible local CSV files (headers such as `F [N],m [kg],a [m/s^2]`), the supported
+NASA exoplanet source for the Kepler claim, and — only when `--simulate` is given — a clearly
+labelled simulation generated from the catalog equation itself. Simulation is **off by default**.
+A lack of usable data produces an honest inconclusive investigation.
+
+```bash
+phy-discover research autonomous --field classical mechanics --data-dir data/ --recursive \
+  --max-cycles 5 --runtime-seconds 300 --out-dir research/ --verbose
+phy-discover research autonomous --resume RUN_ID --data-dir new-data/ --max-cycles 5
+phy-discover research autonomous --field electromagnetism --simulate --max-cycles 2
+```
+
+Each invocation runs at most `--max-cycles` tasks within `--runtime-seconds`. The runtime limit
+is cooperative: it is checked between stages and inside the discovery search loops, and an
+interrupted task returns to the queue instead of saving a partial report. Task states are
+`queued`, `running`, `completed`, `inconclusive`, and `failed`; errors and attempts are stored.
+On resume, interrupted `running` tasks are recovered, transient network/timeout failures are
+retried once, deterministic failures stay failed, and completed tasks are never rerun. A new
+run skips claims that already have an active or completed task, or three failed/inconclusive
+attempts, to prevent duplicate work.
+
+When an investigation finishes, its report's testable question or missing-evidence item is
+queued as a follow-up task (capped by `--max-follow-ups`). Follow-up tasks need new
+unit-compatible evidence; they exclude the parent dataset by digest and never use simulations.
+Every run writes a Markdown and JSON summary plus the individual investigation Markdown, JSON,
+and SVG files. The summary distinguishes observed, published, catalogue, simulated, and
+unclassified evidence categories. Reports state model comparisons, held-out errors, dimensions,
+uncertainty diagnostics, experiment-plan status, and limitations. These autonomous runs are
+software workflows: they do not establish new physics, and simulated results remain labelled
+software checks.
 
 Knowledge imports use the versioned `phy-discover-knowledge/v1` JSON format and require source
 records with HTTPS URLs, organization, source type, and attribution metadata. Claims contain a

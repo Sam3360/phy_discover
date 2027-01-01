@@ -1,6 +1,70 @@
 # Development log
 
-## Current research-platform milestone
+## Autonomous research queue milestone
+
+### Implemented
+
+- Completed and integrated the preserved autonomous research draft into
+  `research autonomous` (CLI, SQLite persistence, task lifecycle, reports).
+- Added durable task records with `task_kind` (`catalog_check` / `follow_up`), attempt counts,
+  outcome JSON, and parent investigation links. Schema migration adds the new columns to
+  existing databases without dropping data.
+- Implemented bounded task lifecycle: queued, running, completed, inconclusive, failed; detailed
+  error metadata; recovery of interrupted `running` tasks on resume; one bounded retry for
+  transient network/timeout failures; deterministic failures stay failed; completed tasks are
+  never rerun.
+- Added duplicate-task prevention: new runs skip claims with an active/completed task or three
+  failed/inconclusive attempts, and follow-up tasks are unique per claim and parent
+  investigation.
+- Follow-up queueing now derives one follow-up question per completed catalog check from the
+  report's testable question or missing-evidence item (capped by `--max-follow-ups`). Follow-up
+  tasks exclude the parent dataset by digest, do not reuse it as new evidence, and never use
+  simulations.
+- Local dataset discovery is unit-aware and now loads selected unit-header CSVs with plain
+  variable names while preserving the original file paths and byte digest in provenance.
+  Fixed the draft's `relation_for` static-call bug and list-of-in-memory-dataset handling in
+  `run_investigation`.
+- Simulation is disabled by default for new autonomous runs (`--simulate` enables it) and is
+  always labelled `simulated` with non-independent provenance; simulated data cannot update
+  discovery memory.
+- Runtime limits are now meaningful: `run_investigation` and `engine.discover` accept a
+  cooperative deadline checked between stages and inside the main search loops. Exhaustion
+  raises `RuntimeBudgetExhausted`, returns the current task to the queue, and stops the
+  invocation with a clear stopping condition.
+- Autonomous runs write a Markdown summary, a machine-readable JSON summary, and individual
+  investigation Markdown/JSON/SVG reports. Summaries show evidence provenance categories,
+  candidate relationships, catalog model comparisons, validation/uncertainty status,
+  experiment-plan status, follow-up queue, and limitations.
+- Added focused tests in `tests/test_autonomous.py` covering local-data completion and reports,
+  missing-evidence honesty, simulation labelling and memory safeguards, restart/resume,
+  interrupted-task recovery, transient failure retry, runtime budget enforcement, engine
+  deadline cancellation, duplicate prevention, and the CLI end-to-end path.
+- Preserved the long-term project direction from the temporary handoff in `README.md` and
+  removed `DEVELOPMENT_HANDOFF.md` after extracting its useful information. `phy_discover`
+  remains fully independent of Aether.
+
+### Verified
+
+- `python -m unittest discover -s tests` passes: 48 tests on Python 3.12.3 with NumPy 2.6.0.
+- `python -m py_compile phy_discover.py phy_research.py` succeeds.
+- CLI help for `research autonomous` lists the field/question/resume/data/simulation/cycle/
+  runtime/output/verbose options.
+- Autonomous tests use controlled synthetic fixtures and mocked arXiv failures; they are
+  software checks, not experimental evidence. No live external dataset was retrieved in this
+  environment.
+
+### Remaining limitations (after this milestone)
+
+- Autonomous local-data matching currently requires unit headers that exactly match the
+  catalog claim's declared units. Plain-header CSVs need an explicit `research start --units`
+  instead.
+- Remote data retrieval for autonomous runs is still limited to the NASA exoplanet source for
+  the Kepler claim; broader institutional data adapters remain roadmap work.
+- The queue is a single-writer SQLite workflow without a background scheduler. A run must be
+  invoked again to resume.
+- Model comparison and follow-up ranking remain heuristic; no new physics is claimed.
+
+## Previous research-platform milestone
 
 ### Implemented
 
@@ -132,11 +196,9 @@
 - Model-comparison and experiment-setting scores are heuristics, not calibrated probabilities,
   power calculations, or evidence that a research gap exists.
 - Experiment proposals are not instrument-aware, and no physical experiment has been run.
-- Autonomous investigations can be started and continued manually; there is no background
-  scheduler or durable unattended research queue. Next autonomy milestone should be a bounded,
-  restartable investigation queue that composes existing source retrieval, local knowledge, data
-  analysis, fixed-model rechecks, and reports without treating simulations or repeated data as
-  independent experimental evidence.
+- Autonomous investigations could initially be started and continued only manually. The
+  bounded, restartable queue described in the next milestone now addresses this; a background
+  scheduler is still not implemented.
 - General reports currently generate only observed-versus-predicted plots for up to three
   candidates; residual distributions, broader visualizations, and PDF output are unavailable.
   The pinned CMS example includes a separate descriptive histogram. Broad real-data benchmarks and the
