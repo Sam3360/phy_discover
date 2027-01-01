@@ -1,5 +1,38 @@
 # Development log
 
+## Question-driven research project milestone
+
+### Implemented
+
+- Added `phy_project.py`, a separate project and task persistence layer backed by SQLite.
+- Added deterministic question analysis, field inference, quantity and unit hints, ambiguities,
+  known/unknown information, and bounded subquestion decomposition.
+- Added persistent `ResearchProject` and `ResearchTask` models with task dependencies,
+  typed completion assertions, attempt/outcome records, retry-ready states, cycle detection,
+  atomic task claiming, resume, and project-level reports.
+- Added a bounded autonomous project loop that executes research, computational, simulation,
+  and experimental tasks through existing repository, arXiv metadata, dataset registry,
+  and `run_investigation` interfaces.
+- Added `research question` and `research project` CLI operations for create/run, list,
+  show, resume, Markdown/JSON reports, dataset discovery, and literature metadata.
+- Preserved evidence classes and scientific boundaries: simulation and catalogue/derived data
+  never satisfy independent experimental validation.
+
+### Verified
+
+- Focused project tests cover persistence/resume, dependency cycles, task outcomes,
+  bounded execution, report schemas, and the question CLI.
+- Existing and project test suites are expected to run in the project virtual environment.
+
+### Limitations
+
+- Question analysis is deterministic and heuristic, not an external AI or theorem extractor.
+- Literature tasks use local knowledge and arXiv metadata only; full paper review remains manual.
+- The experimental task creates a proposed plan and evaluates independence; it does not control
+  hardware or claim that a physical experiment was performed.
+- Simulations remain an explicit future fallback unless a validated parameterised model and
+  recorded assumptions are available.
+
 ## Autonomous scientific dataset discovery milestone
 
 ### Implemented

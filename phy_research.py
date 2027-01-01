@@ -4603,10 +4603,204 @@ def main(argv=None):
     autonomous.add_argument("--out-dir", default=".", help="directory for run and investigation reports")
     autonomous.add_argument("--seed", type=int, default=42)
     autonomous.add_argument("--verbose", action="store_true", help="print stage progress")
+    question_project = actions.add_parser(
+        "question",
+        help="create and run a persistent, question-driven research project",
+    )
+    question_project.add_argument("--question")
+    question_project.add_argument("--field", default="general")
+    question_project.add_argument("--concept", action="append", default=None)
+    question_project.add_argument("--provider", action="append", default=None)
+    question_project.add_argument("--max-cycles", type=int, default=5)
+    question_project.add_argument("--runtime-seconds", "--runtime", dest="runtime_seconds",
+                                 type=float, default=180)
+    question_project.add_argument("--out-dir", default=".")
+    question_project.add_argument("--db", default="phy_research.sqlite3")
+    question_project.add_argument("--dataset-cache-dir")
+    question_project.add_argument("--seed", type=int, default=42)
+    question_project_discovery = question_project.add_mutually_exclusive_group()
+    question_project_discovery.add_argument(
+        "--discover", dest="discover", action="store_true", default=True,
+    )
+    question_project_discovery.add_argument(
+        "--no-discover", dest="discover", action="store_false",
+    )
+    question_project.set_defaults(discover=True)
+    question_project_literature = question_project.add_mutually_exclusive_group()
+    question_project_literature.add_argument(
+        "--literature", dest="literature", action="store_true", default=True,
+    )
+    question_project_literature.add_argument(
+        "--no-literature", dest="literature", action="store_false",
+    )
+    question_project.set_defaults(literature=True)
+    question_project.add_argument("--resume", metavar="PROJECT_ID")
+    question_project.add_argument("--json", action="store_true")
+
+    project = actions.add_parser(
+        "project",
+        help="create, list, inspect, resume, or report persistent research projects",
+    )
+    project_actions = project.add_subparsers(dest="project_action", required=True)
+    project_question = project_actions.add_parser("question", help="create and run a project")
+    project_question.add_argument("--question", required=True)
+    project_question.add_argument("--field", default="general")
+    project_question.add_argument("--provider", action="append", default=None)
+    project_question.add_argument("--max-cycles", type=int, default=5)
+    project_question.add_argument("--runtime-seconds", "--runtime", dest="runtime_seconds",
+                                 type=float, default=180)
+    project_question.add_argument("--out-dir", default=".")
+    project_question.add_argument("--db", default="phy_research.sqlite3")
+    project_question.add_argument("--dataset-cache-dir")
+    project_question.add_argument("--seed", type=int, default=42)
+    project_question_discovery = project_question.add_mutually_exclusive_group()
+    project_question_discovery.add_argument("--discover", dest="discover", action="store_true",
+                                            default=True)
+    project_question_discovery.add_argument("--no-discover", dest="discover", action="store_false")
+    project_question.set_defaults(discover=True)
+    project_question.add_argument("--json", action="store_true")
+    project_actions.add_parser("list", help="list saved projects").add_argument(
+        "--db", default="phy_research.sqlite3",
+    )
+    project_show = project_actions.add_parser("show", help="show a project and task graph")
+    project_show.add_argument("project_id")
+    project_show.add_argument("--db", default="phy_research.sqlite3")
+    project_show.add_argument("--format", choices=["md", "json"], default="md")
+    project_show.add_argument("--out")
+    project_resume = project_actions.add_parser("resume", help="resume a saved project")
+    project_resume.add_argument("project_id")
+    project_resume.add_argument("--provider", action="append", default=None)
+    project_resume.add_argument("--max-cycles", type=int, default=5)
+    project_resume.add_argument("--runtime-seconds", "--runtime", dest="runtime_seconds",
+                                type=float, default=180)
+    project_resume.add_argument("--out-dir", default=".")
+    project_resume.add_argument("--db", default="phy_research.sqlite3")
+    project_resume.add_argument("--dataset-cache-dir")
+    project_resume.add_argument("--seed", type=int, default=42)
+    project_resume_discovery = project_resume.add_mutually_exclusive_group()
+    project_resume_discovery.add_argument("--discover", dest="discover", action="store_true",
+                                          default=True)
+    project_resume_discovery.add_argument("--no-discover", dest="discover", action="store_false")
+    project_resume.set_defaults(discover=True)
+    project_resume.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "datasets":
         return run_dataset_command(args)
     repo = ResearchRepository(args.db)
+
+    if args.command == "research" and args.action in ("question", "project"):
+        from phy_project import (
+            ResearchProjectRepository,
+            create_research_project,
+            render_project_json,
+            render_project_markdown,
+            run_research_project,
+            write_project_reports,
+        )
+
+        if args.action == "question":
+            if getattr(args, "resume", None):
+                project_id = args.resume
+            else:
+                if not getattr(args, "question", None):
+                    parser.error("--question is required when creating a project")
+                project = create_research_project(
+                    args.question,
+                    field=args.field,
+                    database=args.db,
+                )
+                project_id = project.project_id
+            project = run_research_project(
+                project_id,
+                max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds,
+                discover=args.discover,
+                providers=args.provider,
+                dataset_cache_dir=args.dataset_cache_dir,
+                literature=args.literature,
+                database=args.db,
+                seed=args.seed,
+                resume=bool(args.resume),
+            )
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
+            return 0 if project.status == "completed" else 2
+
+        if args.project_action == "question":
+            project = create_research_project(
+                args.question,
+                field=args.field,
+                database=args.db,
+            )
+            project = run_research_project(
+                project.project_id,
+                max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds,
+                discover=args.discover,
+                providers=args.provider,
+                dataset_cache_dir=args.dataset_cache_dir,
+                database=args.db,
+                seed=args.seed,
+            )
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
+            return 0 if project.status == "completed" else 2
+
+        project_repo = ResearchProjectRepository(args.db)
+        if args.project_action == "list":
+            rows = project_repo.list_projects()
+            for row in rows:
+                print(f"{row['project_id']} [{row['status']}] {row['field']}: {row['question']}")
+            if not rows:
+                print("No research projects found.")
+            return 0
+
+        if args.project_action == "show":
+            project = project_repo.get_project(args.project_id)
+            if project is None:
+                parser.error(f"Research project not found: {args.project_id}")
+            content = (
+                render_project_markdown(project) if args.format == "md"
+                else json.dumps(render_project_json(project), indent=2, sort_keys=True)
+            )
+            if args.out:
+                output = Path(args.out)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(content, encoding="utf-8")
+            else:
+                print(content)
+            return 0
+
+        if args.project_action == "resume":
+            project = run_research_project(
+                args.project_id,
+                max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds,
+                discover=args.discover,
+                providers=args.provider,
+                dataset_cache_dir=args.dataset_cache_dir,
+                database=args.db,
+                seed=args.seed,
+                resume=True,
+            )
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
+            return 0 if project.status == "completed" else 2
 
     if args.command == "knowledge":
         if args.export_json:
