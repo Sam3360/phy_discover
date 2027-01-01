@@ -23,8 +23,8 @@ from phy_research import (
 )
 
 
-def _write_force_csv(directory):
-    rng = np.random.default_rng(1)
+def _write_force_csv(directory, seed=1):
+    rng = np.random.default_rng(seed)
     mass = np.exp(rng.uniform(np.log(0.2), np.log(20), 90))
     acceleration = np.exp(rng.uniform(np.log(0.1), np.log(30), 90))
     force = mass * acceleration * (1 + rng.normal(0, 0.002, 90))
@@ -338,6 +338,161 @@ class AutonomousResearchTests(unittest.TestCase):
             self.assertIn("no eligible", second["stopping_condition"])
             markdown = render_autonomous_markdown(second)
             self.assertIn("No eligible reviewed", markdown)
+
+    def test_evidence_selection_failure_is_recorded_per_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = str(root / "research.sqlite3")
+            with patch.object(
+                phy_research, "_autonomous_selection", side_effect=OSError("disk error")
+            ):
+                summary = run_autonomous_research(
+                    field="electromagnetism", question="ohm",
+                    data_directory=str(root / "empty"), simulate_missing=False,
+                    database=db, memory=False, max_cycles=1, runtime_seconds=30,
+                )
+            self.assertEqual(summary["status"], "failed")
+            task = summary["tasks"][0]
+            self.assertEqual(task["status"], "failed")
+            self.assertIn("disk error", task["error"])
+            self.assertFalse(task["retryable"])
+            self.assertEqual(task["selection_kind"], "selection_error")
+            stored = ResearchRepository(db).get_autonomous_run(summary["autonomous_run_id"])
+            self.assertEqual(stored["status"], "failed")
+            self.assertEqual(stored["tasks"][0]["status"], "failed")
+
+    def test_claim_autonomous_task_is_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = ResearchRepository(str(root / "research.sqlite3"))
+            repository.create_autonomous_run(
+                "run-1", "electromagnetism", {"seed": 42},
+                [{"claim_id": "ohms-law", "question": "check ohm"}],
+            )
+            self.assertTrue(repository.claim_autonomous_task("run-1", 0))
+            self.assertFalse(repository.claim_autonomous_task("run-1", 0))
+            run = repository.get_autonomous_run("run-1")
+            self.assertEqual(run["tasks"][0]["status"], "running")
+            self.assertEqual(run["tasks"][0]["attempts"], 1)
+
+    def test_follow_up_uses_only_new_dataset_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_force_csv(root / "first")
+            db = str(root / "research.sqlite3")
+            first = run_autonomous_research(
+                field="classical mechanics", question="newton",
+                data_directory=str(root), recursive=True, simulate_missing=False,
+                database=db, memory=False, max_cycles=1, runtime_seconds=60,
+                max_follow_ups=1,
+            )
+            self.assertEqual(first["tasks"][0]["status"], "completed")
+            self.assertEqual(first["tasks"][1]["status"], "queued")
+            _write_force_csv(root / "second", seed=2)
+            resumed = run_autonomous_research(
+                resume_run_id=first["autonomous_run_id"], max_cycles=3,
+                runtime_seconds=60, database=db, memory=False, max_follow_ups=1,
+            )
+            follow_up = resumed["tasks"][1]
+            self.assertEqual(follow_up["task_kind"], "follow_up")
+            self.assertEqual(follow_up["status"], "completed")
+            self.assertEqual(follow_up["selection_kind"], "local_csv")
+            report = ResearchRepository(db).get_investigation(follow_up["investigation_id"])
+            external = report["dataset"]["provenance"]["external_provenance"]
+            self.assertEqual(len(external["source_files"]), 1)
+            self.assertEqual(Path(external["source_files"][0]).parent.name, "second")
+            self.assertEqual(len(external["source_file_digests"]), 1)
+
+    def test_remote_csv_url_is_fetched_with_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_bytes = (
+                "F [N],m [kg],a [m/s^2]\n"
+                + "\n".join(f"{i + 1},1,{i + 1}" for i in range(20))
+                + "\n"
+            ).encode("utf-8")
+
+            class Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, size=-1):
+                    return csv_bytes[:size] if size and size > 0 else csv_bytes
+
+            url = "https://example.org/force.csv"
+            with patch("urllib.request.urlopen", return_value=Response()):
+                summary = run_autonomous_research(
+                    field="classical mechanics", question="newton",
+                    data_directory=str(root / "empty"), simulate_missing=False,
+                    dataset_urls=[url], database=str(root / "research.sqlite3"),
+                    memory=False, max_cycles=1, runtime_seconds=60, max_follow_ups=0,
+                )
+            task = summary["tasks"][0]
+            self.assertEqual(task["selection_kind"], "remote_csv")
+            self.assertEqual(task["data_kind"], "user_provided_unclassified")
+            report = ResearchRepository(str(root / "research.sqlite3")).get_investigation(
+                task["investigation_id"]
+            )
+            external = report["dataset"]["provenance"]["external_provenance"]
+            self.assertEqual(external["url"], url)
+            self.assertEqual(external["data_kind"], "user_provided_unclassified")
+            self.assertEqual(len(external["source_files_sha256"]), 64)
+            markdown = phy_research.render_markdown(report)
+            self.assertIn("Evidence class: `user_provided_unclassified`", markdown)
+            self.assertIn(url, markdown)
+
+    def test_remote_network_failure_retries_once_then_stops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = str(root / "research.sqlite3")
+            url = "https://example.org/force.csv"
+            with patch(
+                "urllib.request.urlopen",
+                side_effect=urllib.error.URLError("offline"),
+            ) as mocked:
+                first = run_autonomous_research(
+                    field="classical mechanics", question="newton",
+                    data_directory=str(root / "empty"), simulate_missing=False,
+                    dataset_urls=[url], database=db, memory=False,
+                    max_cycles=1, runtime_seconds=30, max_follow_ups=0,
+                )
+                self.assertEqual(first["tasks"][0]["status"], "inconclusive")
+                self.assertTrue(first["tasks"][0]["retryable"])
+                self.assertIn("network error", first["tasks"][0]["detail"])
+                second = run_autonomous_research(
+                    resume_run_id=first["autonomous_run_id"], max_cycles=1,
+                    runtime_seconds=30, database=db, memory=False, max_follow_ups=0,
+                )
+                self.assertEqual(second["tasks"][0]["attempts"], 2)
+                self.assertEqual(second["tasks"][0]["status"], "inconclusive")
+                third = run_autonomous_research(
+                    resume_run_id=first["autonomous_run_id"], max_cycles=1,
+                    runtime_seconds=30, database=db, memory=False, max_follow_ups=0,
+                )
+                self.assertEqual(third["tasks"][0]["attempts"], 2)
+                self.assertEqual(mocked.call_count, 2)
+            with self.assertRaises(ValueError):
+                run_autonomous_research(dataset_urls=["http://example.org/f.csv"], database=db)
+
+    def test_investigation_markdown_shows_evidence_class(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = run_autonomous_research(
+                field="electromagnetism", question="ohm",
+                data_directory=str(root / "empty"), simulate_missing=True,
+                database=str(root / "research.sqlite3"), memory=False,
+                max_cycles=1, runtime_seconds=60, max_follow_ups=0,
+            )
+            report = ResearchRepository(str(root / "research.sqlite3")).get_investigation(
+                summary["tasks"][0]["investigation_id"]
+            )
+            markdown = phy_research.render_markdown(report)
+            self.assertIn("Evidence class: `simulated`", markdown)
+            self.assertIn("Simulated data, not experimental evidence", markdown)
+            self.assertIn("Caller-declared independent validation: `false`", markdown)
 
     def test_cli_autonomous_runs_and_writes_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:

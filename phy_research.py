@@ -9,6 +9,7 @@ import argparse
 import csv
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -910,6 +911,17 @@ class ResearchRepository:
                 (json.dumps(_json_safe(budget), sort_keys=True), run_id),
             )
 
+    def claim_autonomous_task(self, run_id, ordinal):
+        """Atomically move one queued task to running; False if another worker has it."""
+        with self.connect() as db:
+            cursor = db.execute(
+                """UPDATE autonomous_tasks
+                   SET status='running', attempts=attempts+1, updated_at=?
+                   WHERE autonomous_run_id=? AND ordinal=? AND status='queued'""",
+                (_utc_now(), run_id, ordinal),
+            )
+            return cursor.rowcount == 1
+
     def update_autonomous_task(self, run_id, ordinal, status=None, selection=None,
                                investigation_id=None, detail=None, outcome=None,
                                attempts=None, increment_attempts=False):
@@ -1211,6 +1223,29 @@ def _file_set_digest(paths):
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
     return digest.hexdigest()
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_text(path, text):
+    """Write text through a temporary file so a crash cannot leave a partial report."""
+    path = Path(path)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        if temp.exists():
+            try:
+                temp.unlink()
+            except OSError:
+                pass
 
 
 def _default_memory_path(database, field):
@@ -2338,6 +2373,8 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
                        "digest_scope": digest_scope}
     if dataset_provenance:
         source_info["external_provenance"] = _json_safe(dataset_provenance)
+        if dataset_provenance.get("source_label"):
+            source_info["source"] = str(dataset_provenance["source_label"])
     if data_kind:
         source_info["data_kind"] = data_kind
     elif nasa_data:
@@ -2701,8 +2738,26 @@ def continue_investigation(run_id, dataset=None, units=None, source=None,
     )
 
 
+def _header_schema(columns, required, expected_units):
+    """Return the (variable, unit) schema when headers match the claim exactly."""
+    names, units, duplicate = {}, {}, False
+    for header in columns:
+        variable, unit = engine.split_header(header)
+        if variable in names:
+            duplicate = True
+            break
+        names[variable] = header
+        units[variable] = unit
+    if duplicate or not required <= set(names):
+        return None
+    if any(units.get(variable) != expected_units[variable] for variable in required):
+        return None
+    return tuple(sorted((name, units[name]) for name in names))
+
+
 def _find_local_dataset_for_claim(claim, directory, recursive=False, max_files=200,
-                                  exclude_digests=None):
+                                  exclude_digests=None, exclude_paths=None,
+                                  deadline=None):
     relation = ResearchRepository.relation_for(claim)
     if relation is None:
         return None
@@ -2717,28 +2772,26 @@ def _find_local_dataset_for_claim(claim, directory, recursive=False, max_files=2
     }
     if any(not unit for unit in expected_units.values()):
         return None
+    excluded_paths = {str(Path(item).expanduser().resolve()) for item in (exclude_paths or ())}
     groups = {}
     for path in sorted(paths)[:max_files]:
-        if path.name.startswith("phy_") or path.is_symlink() or path.stat().st_size > 20_000_000:
-            continue
+        _check_deadline(deadline)
         try:
+            resolved = str(path.resolve())
+            if (path.name.startswith("phy_") or path.is_symlink()
+                    or resolved in excluded_paths or path.stat().st_size > 20_000_000):
+                continue
+            with path.open(newline="", encoding="utf-8-sig") as stream:
+                raw_headers = [item.strip() for item in next(csv.reader(stream), [])]
+            if not raw_headers or len(raw_headers) != len(set(raw_headers)):
+                continue
             columns = engine._read_csv_table(os.fspath(path))
-        except (OSError, ValueError, UnicodeDecodeError):
+        except (OSError, ValueError, UnicodeDecodeError, csv.Error):
             continue
-        names, units, duplicate = {}, {}, False
-        for header in columns:
-            variable, unit = engine.split_header(header)
-            if variable in names:
-                duplicate = True
-                break
-            names[variable] = header
-            units[variable] = unit
-        if duplicate or not required <= set(names):
+        signature = _header_schema(columns, required, expected_units)
+        if signature is None:
             continue
-        if any(units.get(variable) != expected_units[variable] for variable in required):
-            continue
-        signature = tuple(sorted((name, units[name]) for name in names))
-        groups.setdefault(signature, []).append(os.fspath(path))
+        groups.setdefault(signature, []).append(resolved)
     if not groups:
         return None
     excluded = set(exclude_digests or ())
@@ -2746,19 +2799,21 @@ def _find_local_dataset_for_claim(claim, directory, recursive=False, max_files=2
     for signature, dataset_paths in groups.items():
         try:
             digest = _file_set_digest(dataset_paths)
+            file_digests = {path: _sha256_file(path) for path in dataset_paths}
         except OSError:
             continue
-        if digest in excluded:
+        if digest in excluded or any(value in excluded for value in file_digests.values()):
             continue
-        candidates.append((signature, dataset_paths, digest))
+        candidates.append((signature, dataset_paths, digest, file_digests))
     if not candidates:
         return None
-    signature, dataset_paths, digest = min(
+    signature, dataset_paths, digest, file_digests = min(
         candidates, key=lambda item: (-len(item[1]), item[0])
     )
     return {
         "kind": "local_csv",
         "dataset_paths": dataset_paths,
+        "file_digests": file_digests,
         "units": {variable: expected_units[variable] for variable in required},
         "outputs": [relation.lhs_var()] if relation.is_explicit() else None,
         "matched_schema": list(signature),
@@ -2806,15 +2861,121 @@ def _simulate_claim_data(claim, seed, experiments=3, rows_per_experiment=72,
     return generated
 
 
+def _fetch_remote_csv(url, timeout=15, limit=20_000_000):
+    """Fetch one user-supplied HTTPS CSV with size and header checks."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("remote dataset URL must be HTTPS")
+    request = urllib.request.Request(url, headers={"User-Agent": "phy-discover/0.2"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("remote dataset exceeds the 20 MB size limit")
+    if not raw.strip():
+        raise ValueError("remote dataset is empty")
+    text = raw.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text))
+    fieldnames = [name.strip() for name in (reader.fieldnames or []) if name is not None]
+    if not fieldnames:
+        raise ValueError("remote dataset has no header row")
+    if len(fieldnames) != len(set(fieldnames)):
+        raise ValueError("remote dataset has duplicate header names")
+    rows = list(reader)
+    if not rows:
+        raise ValueError("remote dataset has no data rows")
+    columns = {}
+    for name in fieldnames:
+        values = [(row.get(name) or "").strip() for row in rows]
+        parsed_values, bad = [], 0
+        for value in values:
+            try:
+                parsed_values.append(float(value) if value else np.nan)
+            except ValueError:
+                parsed_values.append(np.nan)
+                bad += 1
+        filled = sum(1 for value in values if value)
+        if filled and bad <= 0.2 * filled:
+            columns[name] = np.asarray(parsed_values, dtype=float)
+        else:
+            columns[name] = np.asarray(values, dtype=object)
+    return columns, hashlib.sha256(raw).hexdigest()
+
+
+def _find_remote_dataset_for_claim(claim, urls, exclude_urls=None, exclude_digests=None,
+                                   deadline=None):
+    """Try user-supplied HTTPS CSV URLs for unit-compatible columns."""
+    relation = ResearchRepository.relation_for(claim)
+    if relation is None or not urls:
+        return None, [], False
+    required = relation.variables()
+    expected_units = {
+        variable: claim["variables"].get(variable, {}).get("unit")
+        for variable in required
+    }
+    if any(not unit for unit in expected_units.values()):
+        return None, [], False
+    excluded_urls = set(exclude_urls or ())
+    excluded = set(exclude_digests or ())
+    errors, transient = [], False
+    for url in urls:
+        _check_deadline(deadline)
+        if url in excluded_urls:
+            continue
+        try:
+            columns, content_sha256 = _fetch_remote_csv(url)
+        except urllib.error.HTTPError as exc:
+            errors.append(f"{url}: HTTP error {exc.code}")
+            transient = True
+            continue
+        except (urllib.error.URLError, TimeoutError) as exc:
+            errors.append(f"{url}: network error: {exc}")
+            transient = True
+            continue
+        except (OSError, ValueError, UnicodeDecodeError, csv.Error) as exc:
+            errors.append(f"{url}: {exc}")
+            continue
+        signature = _header_schema(columns, required, expected_units)
+        if signature is None:
+            errors.append(
+                f"{url}: headers or units do not match required variables {sorted(required)}"
+            )
+            continue
+        if content_sha256 in excluded:
+            continue
+        return {
+            "kind": "remote_csv",
+            "url": url,
+            "retrieved_at": _utc_now(),
+            "content_sha256": content_sha256,
+            "dataset": columns,
+            "units": {variable: expected_units[variable] for variable in required},
+            "outputs": [relation.lhs_var()] if relation.is_explicit() else None,
+            "matched_schema": [name for name, _ in signature],
+        }, errors, transient
+    return None, errors, transient
+
+
 def _autonomous_selection(claim, data_directory, recursive, simulate_missing, seed,
-                          task_kind="catalog_check", exclude_digests=None):
+                          task_kind="catalog_check", exclude_digests=None,
+                          dataset_urls=None, exclude_urls=None, exclude_paths=None,
+                          deadline=None):
     local = _find_local_dataset_for_claim(
-        claim, data_directory, recursive, exclude_digests=exclude_digests
+        claim, data_directory, recursive, exclude_digests=exclude_digests,
+        exclude_paths=exclude_paths, deadline=deadline,
     )
     if local:
         return local
+    remote, remote_errors, transient = _find_remote_dataset_for_claim(
+        claim, dataset_urls or (), exclude_urls=exclude_urls,
+        exclude_digests=exclude_digests, deadline=deadline,
+    )
+    if remote:
+        return remote
     if claim["id"] == "kepler-third-law" and task_kind == "catalog_check":
-        return {"kind": "nasa-exoplanets", "source": "nasa-exoplanets", "outputs": ["P"]}
+        selection = {"kind": "nasa-exoplanets", "source": "nasa-exoplanets", "outputs": ["P"]}
+        if remote_errors:
+            selection["remote_dataset_errors"] = remote_errors
+        return selection
     if simulate_missing and task_kind == "catalog_check":
         synthetic = _simulate_claim_data(claim, seed)
         if synthetic is not None:
@@ -2852,19 +3013,29 @@ def _autonomous_selection(claim, data_directory, recursive, simulate_missing, se
             "No unit-compatible local CSV, supported remote source, or simulatable reviewed "
             "equation was available."
         )
-    return {"kind": "missing_evidence", "reason": reason}
+    if remote_errors:
+        reason += " Remote dataset URL checks: " + "; ".join(remote_errors)
+    return {
+        "kind": "missing_evidence",
+        "reason": reason,
+        "retryable": bool(transient),
+        **({"remote_dataset_errors": remote_errors} if remote_errors else {}),
+    }
 
 
 def _public_selection(selection):
     """Selection record without large in-memory arrays, safe to store as JSON."""
     public = dict(selection)
+    dataset = public.pop("dataset", None)
     if public.get("kind") == "simulated":
         experiments = selection.get("dataset") or []
-        public.pop("dataset", None)
         public["simulated_experiments"] = len(experiments)
         public["simulated_rows"] = sum(
             len(next(iter(experiment.values()))) for experiment in experiments if experiment
         )
+    elif public.get("kind") == "remote_csv" and dataset:
+        first = next(iter(dataset.values()))
+        public["remote_rows"] = int(len(first))
     return public
 
 
@@ -2989,9 +3160,9 @@ def _write_autonomous_reports(summary, repository, out_dir):
         safe_inv = re.sub(r"[^A-Za-z0-9_-]", "", str(investigation_id)) or "report"
         md_path = out / f"phy_research_{safe_inv}.md"
         json_path = out / f"phy_research_{safe_inv}.json"
-        md_path.write_text(render_markdown(report), encoding="utf-8")
-        json_path.write_text(
-            json.dumps(report, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8"
+        _atomic_write_text(md_path, render_markdown(report))
+        _atomic_write_text(
+            json_path, json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
         )
         written_reports.append({
             "investigation_id": investigation_id,
@@ -3005,10 +3176,10 @@ def _write_autonomous_reports(summary, repository, out_dir):
         "summary_json": str(json_path),
         "investigation_reports": written_reports,
     }
-    md_path.write_text(render_autonomous_markdown(summary), encoding="utf-8")
-    json_path.write_text(
+    _atomic_write_text(md_path, render_autonomous_markdown(summary))
+    _atomic_write_text(
+        json_path,
         json.dumps(_json_safe(summary), indent=2, sort_keys=True, allow_nan=False),
-        encoding="utf-8",
     )
     return summary["outputs"]
 
@@ -3017,7 +3188,7 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                             data_directory=None, recursive=None, simulate_missing=None,
                             database="phy_research.sqlite3", memory=None, seed=42,
                             progress=None, resume_run_id=None, question=None,
-                            out_dir=None, max_follow_ups=3):
+                            out_dir=None, max_follow_ups=3, dataset_urls=None):
     """Run a bounded, persistent queue of sourced-model investigations.
 
     Each invocation runs at most `max_cycles` tasks within `runtime_seconds`. Tasks,
@@ -3031,6 +3202,18 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
         raise ValueError("runtime_seconds must be between 1 and 3600")
     if not 0 <= int(max_follow_ups) <= 10:
         raise ValueError("max_follow_ups must be between 0 and 10")
+    urls = []
+    for url in (dataset_urls or ()):
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("dataset URLs must be non-empty HTTPS URLs")
+        url = url.strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError(f"dataset URL must be HTTPS: {url}")
+        if url not in urls:
+            urls.append(url)
+    if len(urls) > 20:
+        raise ValueError("dataset URLs are limited to 20 per run")
     repository = ResearchRepository(database)
 
     if resume_run_id:
@@ -3054,6 +3237,10 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             budget["question"] = question
         if max_follow_ups is not None and int(max_follow_ups) != 3:
             budget["max_follow_ups"] = int(max_follow_ups)
+        if urls:
+            budget["dataset_urls"] = list(dict.fromkeys([
+                *(budget.get("dataset_urls") or []), *urls
+            ]))
         repository.update_autonomous_budget(run_id, budget)
         previous_summary = run.get("summary") or {}
         invocations = int(previous_summary.get("invocations", 0)) + 1
@@ -3063,12 +3250,12 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                     run_id, task["ordinal"], "queued",
                     detail="Recovered an interrupted task; it returned to the queue.",
                 )
-            elif (task["status"] == "failed"
+            elif (task["status"] in ("failed", "inconclusive")
                   and (task.get("outcome") or {}).get("retryable")
                   and int(task.get("attempts", 0)) < 2):
                 repository.update_autonomous_task(
                     run_id, task["ordinal"], "queued",
-                    detail="Requeued a transient failure for its bounded retry.",
+                    detail="Requeued a transient retrieval failure for its bounded retry.",
                 )
     else:
         invocations = 1
@@ -3082,6 +3269,7 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             "seed": int(seed),
             "question": question,
             "max_follow_ups": int(max_follow_ups),
+            "dataset_urls": urls,
         }
         claims = repository.search(question or "", field=field, limit=100)
         if question and not claims:
@@ -3198,28 +3386,69 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             cycles += 1
             refresh_summary("running")
             continue
-        repository.update_autonomous_task(
-            run_id, ordinal, "running", increment_attempts=True
-        )
-        parent_report = (
-            repository.get_investigation(task["parent_investigation_id"])
-            if task.get("parent_investigation_id") else None
-        )
-        exclude_digests = set()
-        if parent_report:
-            parent_dataset = parent_report.get("dataset", {})
-            if parent_dataset.get("sha256"):
-                exclude_digests.add(parent_dataset["sha256"])
-            external = parent_dataset.get("provenance", {}).get("external_provenance", {})
-            if external.get("source_files_sha256"):
-                exclude_digests.add(external["source_files_sha256"])
-        selection_seed = int(budget["seed"]) + int(ordinal)
-        selection = _autonomous_selection(
-            claim, budget["data_directory"], budget.get("recursive", False),
-            budget.get("simulate_missing", False), selection_seed,
-            task_kind=task_kind, exclude_digests=exclude_digests,
-        )
-        stored_selection = _public_selection(selection)
+        if not repository.claim_autonomous_task(run_id, ordinal):
+            refresh_summary("running")
+            continue
+        try:
+            parent_report = (
+                repository.get_investigation(task["parent_investigation_id"])
+                if task.get("parent_investigation_id") else None
+            )
+            exclude_digests, exclude_paths, exclude_urls = set(), set(), set()
+            if parent_report:
+                parent_dataset = parent_report.get("dataset", {})
+                if parent_dataset.get("sha256"):
+                    exclude_digests.add(parent_dataset["sha256"])
+                external = parent_dataset.get("provenance", {}).get("external_provenance", {})
+                if external.get("source_files_sha256"):
+                    exclude_digests.add(external["source_files_sha256"])
+                if external.get("content_sha256"):
+                    exclude_digests.add(external["content_sha256"])
+                if external.get("url"):
+                    exclude_urls.add(external["url"])
+                for path in external.get("source_files") or []:
+                    if path:
+                        exclude_paths.add(str(path))
+                for value in (external.get("source_file_digests") or {}).values():
+                    if value:
+                        exclude_digests.add(value)
+            selection_seed = int(budget["seed"]) + int(ordinal)
+            selection = _autonomous_selection(
+                claim, budget["data_directory"], budget.get("recursive", False),
+                budget.get("simulate_missing", False), selection_seed,
+                task_kind=task_kind, exclude_digests=exclude_digests,
+                dataset_urls=budget.get("dataset_urls") or (),
+                exclude_urls=exclude_urls, exclude_paths=exclude_paths,
+                deadline=deadline,
+            )
+            stored_selection = _public_selection(selection)
+        except RuntimeBudgetExhausted as exc:
+            repository.update_autonomous_task(
+                run_id, ordinal, "queued",
+                detail="Time budget exhausted during evidence selection; it returned to the queue.",
+            )
+            stopping = "runtime budget exhausted"
+            if progress:
+                progress("budget", str(exc))
+            break
+        except Exception as exc:
+            retryable = isinstance(exc, (urllib.error.URLError, TimeoutError))
+            repository.update_autonomous_task(
+                run_id, ordinal, "failed",
+                outcome={
+                    "claim_id": claim["id"], "claim_title": claim["title"],
+                    "question": task["question"], "task_kind": task_kind,
+                    "status": "failed", "selection_kind": "selection_error",
+                    "error": str(exc), "error_type": type(exc).__name__,
+                    "retryable": retryable,
+                },
+                detail=f"Evidence selection failed: {exc}",
+            )
+            cycles += 1
+            refresh_summary("running")
+            if progress:
+                progress("task", f"{claim['title']}: evidence selection failed ({exc})")
+            continue
         repository.update_autonomous_task(run_id, ordinal, "running", selection=stored_selection)
         if progress:
             progress(
@@ -3243,6 +3472,10 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                     "being tested; this only tests software recovery."
                 ),
                 "data_kind": "simulated",
+                "source_label": (
+                    "simulated dataset generated from a reviewed catalog equation "
+                    "(not measurements)"
+                ),
                 "simulation": selection["simulation"],
             }
         elif selection["kind"] == "local_csv":
@@ -3269,8 +3502,23 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
                     + ", ".join(selection["dataset_paths"])
                 ),
                 "data_kind": "user_provided_unclassified",
+                "source_label": "local CSV files: " + ", ".join(selection["dataset_paths"]),
                 "source_files": list(selection["dataset_paths"]),
                 "source_files_sha256": selection.get("candidate_sha256"),
+                "source_file_digests": dict(selection.get("file_digests") or {}),
+            }
+        elif selection["kind"] == "remote_csv":
+            provenance = {
+                "citation": (
+                    "Remote CSV retrieved from a user-supplied HTTPS URL; the data are "
+                    "user-provided and not independently classified: " + selection["url"]
+                ),
+                "data_kind": "user_provided_unclassified",
+                "source_label": f"remote CSV from {selection['url']}",
+                "url": selection["url"],
+                "retrieved_at": selection["retrieved_at"],
+                "source_files_sha256": selection["content_sha256"],
+                "content_sha256": selection["content_sha256"],
             }
         elif selection["kind"] == "missing_evidence":
             dataset = None
@@ -3339,6 +3587,17 @@ def run_autonomous_research(field="all", max_cycles=3, runtime_seconds=180,
             selection.get("reason", "No usable evidence produced a validated analysis.")
         )
         outcome = _autonomous_outcome(claim, task, report, stored_selection)
+        retrieval_unavailable = (
+            report.get("dataset", {}).get("data_kind") == "none"
+            and any(
+                event.get("stage") == "evidence_retrieval"
+                and event.get("status") == "unavailable"
+                for event in report.get("events", [])
+            )
+        )
+        outcome["retryable"] = bool(
+            stored_selection.get("retryable") or retrieval_unavailable
+        )
         follow_up = _follow_up_question(report)
         outcome["follow_up_question"] = follow_up
         existing_follow_ups = sum(
@@ -3555,18 +3814,39 @@ def render_markdown(report):
     dataset = report.get("dataset", {})
     lines += [
         f"- Source: {dataset.get('source') or 'none'}",
+        f"- Evidence class: `{dataset.get('data_kind', 'not specified')}`",
         f"- Rows / experiments: {dataset.get('rows', 0)} / {dataset.get('experiments', 0)}",
         f"- SHA-256: `{dataset.get('sha256')}`",
         f"- Digest scope: {dataset.get('digest_scope', 'not available')}",
         f"- Units: `{dataset.get('units', {})}`",
         f"- Saved input snapshot: `{dataset.get('snapshot_status', 'not available')}`",
     ]
+    provenance = dataset.get("provenance", {}) or {}
+    external = provenance.get("external_provenance", {}) or {}
+    if provenance.get("url"):
+        lines.append(f"- Retrieved from: {provenance['url']}")
+    if external.get("citation"):
+        lines.append(f"- Provenance: {external['citation']}")
+    if external.get("url"):
+        lines.append(f"- Source URL: {external['url']}")
+    if external.get("retrieved_at"):
+        lines.append(f"- Retrieved at: {external['retrieved_at']}")
+    if external.get("source_files_sha256"):
+        lines.append(f"- Raw source SHA-256: `{external['source_files_sha256']}`")
+    if "independent_validation" in external:
+        declared = str(bool(external["independent_validation"])).lower()
+        lines.append(f"- Caller-declared independent validation: `{declared}`")
+    if external.get("independence_reason"):
+        lines.append(f"- Independence note: {external['independence_reason']}")
+    if dataset.get("data_kind") == "simulated":
+        lines.append(
+            "- **Simulated data, not experimental evidence.** The synthetic response was "
+            "generated from the catalog equation being tested; this run is a software check."
+        )
     if dataset.get("snapshot_status") == "omitted_above_row_limit_or_unsupported":
         lines.append(
             "- Snapshot unavailable; re-running requires access to the unchanged original input file(s)."
         )
-    if dataset.get("provenance", {}).get("url"):
-        lines.append(f"- Retrieved from: {dataset['provenance']['url']}")
     lines += ["", "## Competing hypotheses and validation", ""]
     if report.get("hypotheses"):
         lines += ["| Relationship | Classification | Held-out error | Dimensions |",
@@ -3593,9 +3873,12 @@ def render_markdown(report):
                 f"Plotted {plot['plotted_points']} of {plot['holdout_rows']} final-holdout rows.",
                 "",
             ]
+    validation = report.get("validation", {})
     lines += ["", "## Validation protocol", "",
-              f"- Strategy: {report.get('validation', {}).get('strategy', 'not run')}",
+              f"- Strategy: {validation.get('strategy', 'not run')}",
               "- The final holdout was not used for candidate selection.",
+              f"- Independent dataset validation: `{validation.get('independent_dataset_validation')}` "
+              f"({validation.get('independence_basis', 'not established')})",
               "- Relationships are not claimed as new physical laws.", "",
               "## Measurement uncertainty", ""]
     uncertainty = report.get("validation", {}).get("measurement_uncertainty", {})
@@ -3860,6 +4143,10 @@ def main(argv=None):
     autonomous.add_argument("--max-follow-ups", type=int, default=3,
                             help="maximum queued follow-up tasks per run (default: 3)")
     autonomous.add_argument("--db", default="phy_research.sqlite3")
+    autonomous.add_argument(
+        "--dataset-url", dest="dataset_url", action="append", default=None,
+        help="HTTPS CSV URL to retrieve and match against claim units (repeatable)",
+    )
     autonomous_memory = autonomous.add_mutually_exclusive_group()
     autonomous_memory.add_argument("--memory", help="override the default field-specific memory file")
     autonomous_memory.add_argument("--no-memory", action="store_true",
@@ -3932,7 +4219,7 @@ def main(argv=None):
                 database=args.db, memory=False if args.no_memory else args.memory,
                 seed=args.seed, progress=progress, resume_run_id=args.resume,
                 question=args.question, out_dir=args.out_dir,
-                max_follow_ups=args.max_follow_ups,
+                max_follow_ups=args.max_follow_ups, dataset_urls=args.dataset_url,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
