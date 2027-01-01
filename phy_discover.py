@@ -56,6 +56,32 @@ from functools import reduce
 import numpy as np
 
 
+# Cooperative cancellation for bounded research runs. The engine is single-threaded;
+# a caller sets a deadline, checks propagate at search-stage and loop boundaries, and a
+# reached deadline raises DiscoveryCancelled so no partial result is committed.
+class DiscoveryCancelled(RuntimeError):
+    """Raised when the configured discovery time budget is exhausted."""
+
+
+_DEADLINE = None
+
+
+def set_deadline(seconds):
+    """Allow at most `seconds` of further search time (None clears the limit)."""
+    global _DEADLINE
+    _DEADLINE = None if seconds is None else time.monotonic() + max(0.0, float(seconds))
+
+
+def clear_deadline():
+    global _DEADLINE
+    _DEADLINE = None
+
+
+def _tick():
+    if _DEADLINE is not None and time.monotonic() >= _DEADLINE:
+        raise DiscoveryCancelled("time budget exhausted")
+
+
 # =============================================================================
 # 1. CONFIG
 # =============================================================================
@@ -842,6 +868,7 @@ class PowerLawFinder:
                 P = P[np.abs(P @ D.T).max(axis=1) < 1e-9]
                 X = np.column_stack([self.cent[v] for v in sub])
                 for p in P:
+                    _tick()
                     if p[0] < 0 or reduce(math.gcd, [int(abs(x)) for x in p]) != 1:
                         continue
                     pf = p / np.abs(p).max()
@@ -856,12 +883,14 @@ class PowerLawFinder:
         cands = []
         for size in range(2, self.cfg.max_subset + 1):
             for sub in itertools.combinations(self.vars, size):
+                _tick()
                 c = self.fit_subset(sub, self.cent_g) or self.fit_subset(sub)
                 if c:
                     cands.append(c)
                     found.add(sub)
         cands += self.dimensionless(found)
         for c in cands:
+            _tick()
             res = self.refine(c)
             if res is None:
                 continue
@@ -1092,6 +1121,7 @@ class ImplicitFinder:
                     else [Feature.mono({})] + [Feature.mono({v: 1}) for v in self.basis])
         capped = Config(**{**self.cfg.__dict__, "accept_err": self.err_cap})
         for lhs in lhs_list:
+            _tick()
             # Occam order: a model that does not use the quantity it predicts is
             # preferred, unless the self-referential (implicit) one is clearly
             # better. Self-referential terms can otherwise fit the noise of lhs.
@@ -1265,6 +1295,7 @@ class SemiLogFinder:
     def run(self):
         out = []
         for t in self.targets:
+            _tick()
             elig_all = [j for j, (v, k) in enumerate(self.cols) if v != t]
             elig_log = [j for j in elig_all if self.cols[j][1] == "log"]
             semi = self._fit_target(t, elig_all)
@@ -1438,9 +1469,11 @@ class PeriodicScan:
     def run(self):
         found = {}
         for t in self.targets:
+            _tick()
             for v in self.sources:
                 if v == t:
                     continue
+                _tick()
                 for w, k in self._scan_pair(t, v):
                     lst = found.setdefault(v, [])
                     if not any(abs(w - w2) / w2 < 2e-3 and abs(k - k2) <= 0.05 * max(k, k2, 1e-9)
@@ -1985,6 +2018,7 @@ class Discoverer:
     def run(self):
         b, cfg = self.b, self.cfg
         t0 = time.time()
+        _tick()
         info = analyze(b, cfg)
         loggable = {v for v, i in info.items() if i["positive"] and i["varying"]}
         varying = [v for v, i in info.items() if i["varying"]]
@@ -2042,6 +2076,7 @@ class Discoverer:
 
     def _search(self, loggable, varying, recalled_lhs):
         b, cfg, mem = self.b, self.cfg, self.memory
+        _tick()
         say(cfg, "\n[POWER LAWS / INVARIANTS] log-space null-space search"
                  + (" + dimensionless groups" if b.dims else ""))
         t_ = time.time()
@@ -2051,6 +2086,7 @@ class Discoverer:
         self._stage("power-law", t_, len(pool))
         targets = [o for o in b.outputs if o in loggable] or sorted(loggable)
         targets = [t for t in targets if t not in recalled_lhs]
+        _tick()
         if mem and mem.should_skip("semilog"):
             say(cfg, "\n[SEMI-LOG LAWS] skipped: this stage has never paid off in memory "
                      "(sampled every 5th run)")
@@ -2088,6 +2124,7 @@ class Discoverer:
         floor = min([e.stats["train"] for e in self.archive.entries], default=None)
         cap = min(cfg.accept_err, max(3 * floor, 0.004)) if floor is not None else None
         trig = []
+        _tick()
         if mem and mem.should_skip("periodic"):
             say(cfg, "\n[PERIODIC SCAN] skipped: never paid off in memory (sampled every 5th run)")
         else:
@@ -2099,6 +2136,7 @@ class Discoverer:
                 say(cfg, "\n[PERIODIC SCAN] oscillation found: "
                          + ", ".join(f"{v}: w={fmt(w)} (period {2 * math.pi / w:.4g})"
                                      + (f", damping {fmt(k)}" if k else "") for v, w, k in trig))
+        _tick()
         imp = ImplicitFinder(b, cfg, basis, cap, self.extra_exps, trig=trig)
         say(cfg, f"\n[IMPLICIT SEARCH] transform library: {len(imp.feats)} features "
                  f"(powers, ratios, products, logs) over {basis}; beam search, "
@@ -2127,6 +2165,7 @@ class Discoverer:
         # approximation (e.g. a power law fitted to a log curve). Its variable was removed from the
         # search, so look for a better relation for it and keep that only if >= 2x more accurate.
         for e in list(self.archive.entries):
+            _tick()
             if (e.cls not in ("NOVEL", "KNOWN") or e.recalled or e.source not in ("power-law", "semilog")
                     or not e.rel.is_explicit() or e.stats["train"] <= 0.005):
                 continue
@@ -2154,6 +2193,7 @@ class Discoverer:
             if e.cls != "DEFINITION":
                 seen |= e.rel.variables()
         missing = [o for o in (b.outputs or varying) if o in varying and o not in seen]
+        _tick()
         if missing and eliminated:
             say(cfg, f"\n[CHAINED SEARCH] still unexplained: {missing}; retrying with all "
                      f"variables (including already-explained readings) as building blocks")
