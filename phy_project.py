@@ -16,7 +16,19 @@ from typing import Iterable
 import numpy as np
 
 from phy_datasets import DatasetQuery, DatasetRegistry, default_registry, validate_payload
-from phy_research import ArxivSearch, ResearchRepository, RuntimeBudgetExhausted, run_investigation
+from phy_evidence import (
+    assess_independence,
+    evidence_identity,
+    hypothesis_key,
+    observation_fingerprints,
+    synthesize_evidence,
+)
+from phy_research import (
+    ArxivSearch,
+    ResearchRepository,
+    RuntimeBudgetExhausted,
+    run_investigation,
+)
 
 
 TASK_TYPES = ("research", "computational", "simulation", "experimental")
@@ -310,10 +322,20 @@ class ResearchProjectRepository:
                     dependency_task_id TEXT NOT NULL REFERENCES research_tasks(task_id) ON DELETE CASCADE,
                     PRIMARY KEY (task_id, dependency_task_id)
                 );
+                CREATE TABLE IF NOT EXISTS research_project_evidence (
+                    evidence_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL REFERENCES research_projects(project_id) ON DELETE CASCADE,
+                    identity_key TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (project_id, identity_key)
+                );
                 CREATE INDEX IF NOT EXISTS research_tasks_project_status
                     ON research_tasks(project_id, status);
                 CREATE INDEX IF NOT EXISTS research_task_dependencies_dependency
                     ON research_task_dependencies(dependency_task_id);
+                CREATE INDEX IF NOT EXISTS research_project_evidence_project
+                    ON research_project_evidence(project_id, created_at, evidence_id);
             """)
             columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(research_tasks)")
@@ -343,6 +365,52 @@ class ResearchProjectRepository:
                 CREATE INDEX IF NOT EXISTS aether_executions_task
                     ON aether_executions(project_id, task_id);
             """)
+            for project_row in db.execute(
+                "SELECT project_id,evidence_json FROM research_projects"
+            ).fetchall():
+                legacy_evidence = json.loads(project_row["evidence_json"] or "[]")
+                if not isinstance(legacy_evidence, list):
+                    raise ValueError(
+                        f"Corrupted evidence ledger for project {project_row['project_id']}: expected a list"
+                    )
+                for item in legacy_evidence:
+                    if not isinstance(item, dict):
+                        raise ValueError(
+                            f"Corrupted evidence ledger for project {project_row['project_id']}: "
+                            "entries must be JSON objects"
+                        )
+                    self._insert_evidence_row(db, project_row["project_id"], item)
+                saved = [
+                    json.loads(row["record_json"])
+                    for row in db.execute(
+                        "SELECT record_json FROM research_project_evidence "
+                        "WHERE project_id=? ORDER BY created_at,evidence_id",
+                        (project_row["project_id"],),
+                    )
+                ]
+                db.execute(
+                    "UPDATE research_projects SET evidence_json=? WHERE project_id=?",
+                    (json.dumps(_json_safe(saved), sort_keys=True), project_row["project_id"]),
+                )
+
+    @staticmethod
+    def _insert_evidence_row(db, project_id, evidence):
+        record = dict(evidence)
+        identity_key = evidence_identity(record)
+        evidence_id = record.get("evidence_id") or uuid.uuid5(
+            uuid.NAMESPACE_URL, f"phy-discover:{project_id}:{identity_key}"
+        ).hex
+        record["evidence_id"] = evidence_id
+        record["identity_key"] = identity_key
+        db.execute(
+            """INSERT OR IGNORE INTO research_project_evidence
+               (evidence_id,project_id,identity_key,record_json,created_at)
+               VALUES (?,?,?,?,?)""",
+            (
+                evidence_id, project_id, identity_key,
+                json.dumps(_json_safe(record), sort_keys=True), record.get("created_at", _utc_now()),
+            ),
+        )
 
     def create_project(self, question: str, field: str = "general",
                        assumptions: Iterable[str] = (), known: Iterable[str] = (),
@@ -440,6 +508,11 @@ class ResearchProjectRepository:
                 "SELECT * FROM research_tasks WHERE project_id=? ORDER BY priority, created_at",
                 (project_id,),
             ).fetchall()
+            evidence_rows = db.execute(
+                "SELECT record_json FROM research_project_evidence "
+                "WHERE project_id=? ORDER BY created_at,evidence_id",
+                (project_id,),
+            ).fetchall()
             dependencies = {
                 task_row["task_id"]: [
                     dep_row["dependency_task_id"]
@@ -487,7 +560,7 @@ class ResearchProjectRepository:
             tasks=tasks,
             history=json.loads(row["history_json"]),
             results=json.loads(row["results_json"]),
-            evidence=json.loads(row["evidence_json"]),
+            evidence=[json.loads(item["record_json"]) for item in evidence_rows],
             sources=json.loads(row["sources_json"]),
             conclusion=json.loads(row["conclusion_json"]),
         )
@@ -510,6 +583,19 @@ class ResearchProjectRepository:
             ).fetchone()
             if row is None:
                 raise ValueError(f"Research project not found: {project_id}")
+            if evidence is not None:
+                for item in evidence:
+                    if not isinstance(item, dict):
+                        raise ValueError("project evidence entries must be JSON objects")
+                    self._insert_evidence_row(db, project_id, item)
+                evidence = [
+                    json.loads(item["record_json"])
+                    for item in db.execute(
+                        "SELECT record_json FROM research_project_evidence "
+                        "WHERE project_id=? ORDER BY created_at,evidence_id",
+                        (project_id,),
+                    )
+                ]
             def replacement(current, incoming):
                 return current if incoming is None else json.dumps(_json_safe(incoming), sort_keys=True)
             db.execute(
@@ -528,6 +614,29 @@ class ResearchProjectRepository:
                     _utc_now(), project_id,
                 ),
             )
+
+    def record_evidence(self, project_id: str, evidence: dict) -> dict:
+        if not isinstance(evidence, dict):
+            raise TypeError("evidence must be a JSON object")
+        with self.connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM research_projects WHERE project_id=?", (project_id,)
+            ).fetchone():
+                raise ValueError(f"Research project not found: {project_id}")
+            self._insert_evidence_row(db, project_id, evidence)
+            rows = db.execute(
+                "SELECT evidence_id,identity_key,record_json FROM research_project_evidence "
+                "WHERE project_id=? ORDER BY created_at,evidence_id",
+                (project_id,),
+            ).fetchall()
+            all_evidence = [json.loads(row["record_json"]) for row in rows]
+            db.execute(
+                "UPDATE research_projects SET evidence_json=?,updated_at=? WHERE project_id=?",
+                (json.dumps(_json_safe(all_evidence), sort_keys=True), _utc_now(), project_id),
+            )
+            identity_key = evidence_identity(evidence)
+            saved_row = next(row for row in rows if row["identity_key"] == identity_key)
+        return json.loads(saved_row["record_json"])
 
     def add_task(self, project_id: str, task_type: str, title: str, description: str,
                  dependencies: Iterable[str] = (), required_assertions=None, priority=100):
@@ -803,7 +912,7 @@ def _check_assertions(task_type: str, result: dict) -> tuple[str, dict, str | No
     if task_type == "research":
         if result.get("knowledge_search_complete"):
             assertions["knowledge_searched"] = True
-        if result.get("sources_recorded"):
+        if result.get("sources_recorded") or result.get("missing_source_coverage_report"):
             assertions["sources_documented"] = True
         status = "completed" if all(assertions.values()) else "inconclusive"
         reason = None if status == "completed" else "No usable sourced knowledge or literature metadata was available."
@@ -900,6 +1009,13 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
     return {
         "knowledge_search_complete": knowledge_complete,
         "sources_recorded": bool(sources),
+        "missing_source_coverage_report": None if sources else {
+            "status": "no_sources_found",
+            "detail": (
+                "The local knowledge search and optional metadata search found no source records; "
+                "this is a coverage gap, not evidence that no relevant literature exists."
+            ),
+        },
         "local_claim_count": len(claims),
         "local_concept_count": len(concepts),
         "sources": sources,
@@ -912,15 +1028,21 @@ def _execute_research_task(project: ResearchProject, task: ResearchTask,
 
 def _execute_computational_task(project: ResearchProject, task: ResearchTask,
                                 discover: bool, providers, dataset_cache_dir,
-                                seed: int, deadline: float) -> dict:
+                                seed: int, deadline: float, input_dataset=None,
+                                input_units=None, input_provenance=None,
+                                input_outputs=None) -> dict:
     if time.monotonic() >= deadline:
         raise RuntimeBudgetExhaustedProject("project runtime budget exhausted")
-    dataset = None
-    units = None
-    dataset_provenance = None
-    provider_outcome = {"discover_attempted": bool(discover), "providers": list(providers or [])}
+    dataset = input_dataset
+    units = input_units
+    dataset_provenance = dict(input_provenance or {}) if dataset is not None else None
+    provider_outcome = {
+        "discover_attempted": bool(discover and dataset is None),
+        "providers": list(providers or []) if dataset is None else [],
+        "local_dataset_supplied": dataset is not None,
+    }
 
-    if discover:
+    if discover and dataset is None:
         registry = default_registry(dataset_cache_dir)
         query_variables = {
             name: item["unit"]
@@ -992,26 +1114,30 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
             deadline=deadline,
         )
     else:
-        candidate_variables = list(dataset.keys())
-        outputs = []
+        input_tables = _dataset_input_tables(dataset)
+        if not input_tables or not input_tables[0]:
+            raise ValueError("The supplied project dataset has no numeric columns")
+        candidate_variables = list(input_tables[0])
+        discovered_outputs = []
         dependent_names = project.analysis["candidate_dependent_variables"]
         for name in dependent_names:
             normalized = name.lower()
             for candidate in candidate_variables:
                 if normalized in candidate.lower() or candidate.lower() in normalized:
-                    outputs.append(candidate)
+                    discovered_outputs.append(candidate)
                     break
-        if not outputs:
+        if not discovered_outputs:
             if "P" in candidate_variables:
-                outputs = ["P"]
+                discovered_outputs = ["P"]
             else:
-                outputs = [candidate_variables[-1]]
+                discovered_outputs = [candidate_variables[-1]]
+        selected_outputs = input_outputs or discovered_outputs
         report = run_investigation(
             project.question,
             field=project.field,
             dataset=dataset,
             units=units,
-            outputs=outputs,
+            outputs=selected_outputs,
             database=_active_database,
             memory=False,
             seed=seed,
@@ -1021,6 +1147,14 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
 
     analysis_complete = report.get("status") not in ("failed",)
     validation_recorded = bool(report.get("validation"))
+    if dataset is None:
+        input_tables = None
+    hypothesis_fingerprints = {}
+    if input_tables is not None:
+        for hypothesis in report.get("hypotheses", []):
+            fingerprints = _fingerprint_hypothesis(hypothesis, input_tables)
+            if fingerprints is not None:
+                hypothesis_fingerprints[hypothesis_key(hypothesis)] = fingerprints
     return {
         "provider": provider_outcome,
         "investigation_id": report.get("id"),
@@ -1030,8 +1164,465 @@ def _execute_computational_task(project: ResearchProject, task: ResearchTask,
         "hypotheses": report.get("hypotheses", []),
         "validation": report.get("validation", {}),
         "dataset": report.get("dataset", {}),
+        "observation_fingerprints": (
+            observation_fingerprints(input_tables) if input_tables is not None else None
+        ),
+        "hypothesis_observation_fingerprints": hypothesis_fingerprints,
         "gap": report.get("gap", {}),
     }
+
+
+def _fingerprint_hypothesis(hypothesis, experiments):
+    variables = set(hypothesis.get("variables", []))
+    if not variables:
+        return None
+    columns = []
+    for experiment in experiments:
+        values = experiment.get("cols", experiment) if isinstance(experiment, dict) else experiment.cols
+        if not variables <= set(values):
+            return None
+        columns.append({name: values[name] for name in sorted(variables)})
+    return observation_fingerprints(columns)
+
+
+def _dataset_input_tables(dataset):
+    from phy_research import engine
+
+    items = dataset if isinstance(dataset, (list, tuple)) else [dataset]
+    tables = []
+    for item in items:
+        if isinstance(item, (str, Path)):
+            raw_table = engine._read_csv_table(str(item))
+            table = {}
+            for header, values in raw_table.items():
+                name, _ = engine.split_header(header)
+                table[name] = values
+            tables.append(table)
+        elif isinstance(item, dict):
+            tables.append(item)
+        else:
+            raw_table = engine._table_from(item)
+            tables.append({str(name): values for name, values in raw_table.items()})
+    return tables
+
+
+def _hypothesis_evidence(project_id, task_result):
+    dataset = dict(task_result.get("dataset") or {})
+    if not dataset.get("sha256") and not dataset.get("provenance"):
+        return []
+    dataset["observation_fingerprints"] = task_result.get("observation_fingerprints")
+    hypotheses = task_result.get("hypotheses") or []
+    fingerprints_by_hypothesis = task_result.get(
+        "hypothesis_observation_fingerprints", {}
+    )
+    records = []
+    for hypothesis in hypotheses:
+        identifier = hypothesis_key(hypothesis)
+        hypothesis_dataset = dict(dataset)
+        hypothesis_dataset["observation_fingerprints"] = fingerprints_by_hypothesis.get(
+            identifier, task_result.get("observation_fingerprints")
+        )
+        validation = hypothesis.get("validation", {})
+        records.append({
+            "project_id": project_id,
+            "hypothesis_id": identifier,
+            "hypothesis": {
+                "relation": hypothesis.get("relation"),
+                "relation_model": hypothesis.get("relation_model"),
+                "classification": hypothesis.get("classification"),
+            },
+            "prediction": {
+                "equation": hypothesis.get("relation"),
+                "fixed_coefficients": False,
+                "basis": "Candidate equation inferred from this dataset; not an independent test.",
+            },
+            "evidence_class": dataset.get("data_kind", "user_provided_unclassified"),
+            "analysis_class": "computational",
+            "role": "development",
+            "partition_usage": {
+                "training": "used for candidate generation",
+                "development": "used for candidate selection",
+                "final_holdout": "evaluated but not used for selection",
+                "independent_dataset_validation": "not performed",
+            },
+            "dataset": hypothesis_dataset,
+            "validation_method": {
+                "method": "candidate discovery with separate training, development, and final holdout partitions",
+                "strategy": validation.get("strategy"),
+                "final_holdout_used_for_selection": False,
+            },
+            "result": validation,
+            "outcome": "model_development_only",
+            "uncertainty": (task_result.get("validation") or {}).get(
+                "measurement_uncertainty", {"status": "not_available"}
+            ),
+            "limitations": list(hypothesis.get("limitations", [])) + [
+                "Within-dataset held-out rows are not independent datasets.",
+                "Model fit or low prediction error does not establish a physical law.",
+            ],
+            "independence_assessment": {
+                "status": "not_independent",
+                "reason": "The dataset was used to generate or select this hypothesis.",
+                "overlap": [],
+            },
+        })
+    return records
+
+
+def _project_hypotheses(project, additional_evidence=()):
+    found = {}
+    for task in project.tasks:
+        for hypothesis in task.result.get("hypotheses", []):
+            try:
+                identifier = hypothesis_key(hypothesis)
+            except ValueError:
+                continue
+            found.setdefault(identifier, {
+                **hypothesis,
+                "hypothesis_id": identifier,
+            })
+    for evidence in (*project.evidence, *additional_evidence):
+        hypothesis = evidence.get("hypothesis")
+        if isinstance(hypothesis, dict):
+            identifier = evidence.get("hypothesis_id")
+            if identifier:
+                found.setdefault(identifier, {**hypothesis, "hypothesis_id": identifier})
+    return list(found.values())
+
+
+def validate_project_hypotheses(project_id: str, dataset, units=None,
+                               provenance=None, database="phy_research.sqlite3",
+                               seed=42, accept_err=0.02,
+                               measurement_uncertainties=None) -> ResearchProject:
+    """Test saved equations unchanged on a new dataset without searching for new models."""
+    from phy_research import (
+        _align_measurement_uncertainties,
+        _dataset_digest,
+        ResearchRepository,
+        engine,
+    )
+
+    if not 0 < float(accept_err) < 1:
+        raise ValueError("accept_err must be between 0 and 1")
+    provenance = dict(provenance or {})
+    if ("independent_validation" in provenance
+            and not isinstance(provenance["independent_validation"], bool)):
+        raise ValueError("provenance.independent_validation must be boolean when supplied")
+    repository = ResearchProjectRepository(database)
+    project = repository.get_project(project_id)
+    if project is None:
+        raise ValueError(f"Research project not found: {project_id}")
+    prior_tasks = [
+        task for task in project.tasks
+        if task.task_type == "computational" and task.result.get("investigation_id")
+    ]
+    if not prior_tasks:
+        raise ValueError("The project has no persisted computational investigation to validate")
+    original_task = prior_tasks[-1]
+    original_report = ResearchRepository(database).get_investigation(
+        original_task.result["investigation_id"]
+    )
+    if original_report is None:
+        raise ValueError("The project's source investigation is missing from persistence")
+    hypotheses = list(original_report.get("hypotheses", []))
+    background_by_id = {
+        model.get("id"): model
+        for model in original_report.get("background", [])
+        if isinstance(model, dict) and model.get("id")
+    }
+    known_comparisons = original_report.get("validation", {}).get(
+        "catalog_model_comparisons", []
+    )
+    existing_hypothesis_ids = {
+        hypothesis_key(item) for item in hypotheses
+    }
+    for comparison in known_comparisons:
+        if not isinstance(comparison, dict):
+            continue
+        model = background_by_id.get(comparison.get("id"))
+        relation_object = ResearchRepository.relation_for(model) if model else None
+        relation_model = (
+            engine.relation_to_dict(relation_object) if relation_object is not None else None
+        )
+        if not isinstance(relation_model, dict):
+            continue
+        known_hypothesis = {
+            "relation": comparison.get("relation"),
+            "relation_model": relation_model,
+            "classification": "known",
+            "title": comparison.get("title") or (model or {}).get("title"),
+            "source": (model or {}).get("source"),
+            "origin": "curated_catalog_model",
+        }
+        identifier = hypothesis_key(known_hypothesis)
+        if identifier not in existing_hypothesis_ids:
+            hypotheses.append(known_hypothesis)
+            existing_hypothesis_ids.add(identifier)
+    if not hypotheses:
+        raise ValueError(
+            "The source investigation has no explicit or curated fixed equations to test"
+        )
+
+    input_tables = _dataset_input_tables(dataset)
+    supplied_ids = provenance.get("observation_ids")
+    if "observation_ids" in provenance and not isinstance(supplied_ids, list):
+        raise ValueError("provenance.observation_ids must be a list when supplied")
+    observation_ids = supplied_ids
+    fingerprints = observation_fingerprints(input_tables, observation_ids=observation_ids)
+    digest, digest_scope = _dataset_digest(None, dataset)
+    parent_dataset = original_report.get("dataset", {})
+    if digest and digest == parent_dataset.get("sha256"):
+        provenance["independent_validation"] = False
+        provenance["independence_reason"] = (
+            "The validation dataset has the same content digest as the hypothesis-development dataset."
+        )
+    data_kind = provenance.get("data_kind", "user_provided_unclassified")
+    if data_kind not in (
+        "observed", "observational", "experimental", "published",
+        "published_observational", "published_experimental", "catalogue",
+        "simulated", "user_provided_unclassified",
+    ):
+        raise ValueError("provenance.data_kind is not a supported evidence classification")
+    provenance["observation_fingerprints"] = fingerprints
+
+    experiments, notes = engine.to_experiments(dataset)
+    dimensions = {}
+    for variable, unit in (units or {}).items():
+        dimension = engine.parse_units(unit)
+        if dimension is not None:
+            dimensions[variable] = dimension
+    if len(dimensions) < 2:
+        dimensions = None
+    config = engine.Config(seed=int(seed), accept_err=float(accept_err), verbose=False)
+    bundle = engine.DataBundle(
+        experiments,
+        config,
+        dims=dimensions,
+        base_dims=engine.BASE_UNITS if dimensions else None,
+    )
+    dataset_record = {
+        "sha256": digest,
+        "digest_scope": digest_scope,
+        "source": provenance.get("url") or provenance.get("source"),
+        "dataset_id": provenance.get("dataset_id"),
+        "provider": provenance.get("provider_id") or provenance.get("provider"),
+        "data_kind": data_kind,
+        "provenance": provenance,
+        "observation_fingerprints": fingerprints,
+        "rows": int(bundle.full.n),
+        "experiments": int(bundle.full.n_exp),
+        "units": dict(units or {}),
+        "coverage": {
+            "variable_ranges": {
+                name: {
+                    "minimum": float(np.min(bundle.full.cols[name])),
+                    "maximum": float(np.max(bundle.full.cols[name])),
+                }
+                for name in bundle.variables
+                if len(bundle.full.cols[name]) and np.all(np.isfinite(bundle.full.cols[name]))
+            },
+            "rows": int(bundle.full.n),
+            "experiments": int(bundle.full.n_exp),
+        },
+    }
+    aligned_uncertainties = None
+    if measurement_uncertainties is not None:
+        aligned_uncertainties, _ = _align_measurement_uncertainties(
+            dataset, measurement_uncertainties
+        )
+        if bundle.full.n_exp != 1:
+            raise ValueError(
+                "measurement_uncertainties currently require one validation experiment"
+            )
+    results = []
+    pending = []
+    for hypothesis in hypotheses:
+        identifier = hypothesis_key(hypothesis)
+        model = hypothesis.get("relation_model")
+        fingerprints_for_hypothesis = None
+        if not isinstance(model, dict):
+            check = {
+                "status": "unavailable",
+                "reason": "The saved hypothesis has no serialized equation for fixed-model testing.",
+            }
+        else:
+            relation = engine.relation_from_dict(model)
+            missing = sorted(relation.variables() - set(bundle.full.cols))
+            if missing:
+                check = {
+                    "status": "unavailable",
+                    "missing_variables": missing,
+                    "reason": "The validation dataset lacks variables required by the saved equation.",
+                }
+            else:
+                fingerprints_for_hypothesis = _fingerprint_hypothesis(
+                    hypothesis, bundle.experiments
+                )
+                stats = engine.evaluate_relation(relation, bundle)
+                dimensions_status = engine.dim_status(relation, bundle)
+                dimensional_failure = dimensions_status.startswith("INCONSISTENT")
+                passed = (
+                    not dimensional_failure
+                    and np.isfinite(stats["test"])
+                    and stats["test"] <= float(accept_err)
+                )
+                check = {
+                    "status": (
+                        "dimensionally_inconsistent" if dimensional_failure else
+                        "held_out_screen_pass" if passed else "held_out_screen_fail"
+                    ),
+                    "held_out_median_relative_error": float(stats["test"]),
+                    "maximum_validation_experiment_error": float(stats["max_exp"]),
+                    "comparison_threshold": float(accept_err),
+                    "dimensions": dimensions_status,
+                    "validation_strategy": bundle.validation_strategy,
+                    "coefficients_refit": False,
+                    "passes_screen": bool(passed),
+                }
+        hypothesis_provenance = dict(provenance)
+        if fingerprints_for_hypothesis is not None:
+            hypothesis_provenance["observation_fingerprints"] = fingerprints_for_hypothesis
+        hypothesis_dataset = dict(dataset_record)
+        hypothesis_dataset["provenance"] = hypothesis_provenance
+        hypothesis_dataset["observation_fingerprints"] = (
+            fingerprints_for_hypothesis or fingerprints
+        )
+        outcome = (
+            "supporting" if check["status"] == "held_out_screen_pass" else
+            "contradicting" if check["status"] in (
+                "held_out_screen_fail", "dimensionally_inconsistent",
+            ) else "unavailable"
+        )
+        uncertainty = {
+            "status": "unavailable",
+            "reason": "No per-observation measurement uncertainty was supplied.",
+            "used_for_fit_or_acceptance": False,
+        }
+        response = relation.lhs_var() if model and check["status"] != "unavailable" else None
+        if aligned_uncertainties and response in aligned_uncertainties:
+            sigma = np.asarray(aligned_uncertainties[response], dtype=float)
+            observed = relation.lhs.eval(bundle.full.cols)
+            predicted = relation.rhs_value(bundle.full.cols)
+            if len(sigma) == len(observed):
+                usable = (
+                    np.isfinite(observed) & np.isfinite(predicted)
+                    & np.isfinite(sigma) & (sigma > 0)
+                )
+                if int(usable.sum()) >= 3:
+                    standardized = np.abs(observed[usable] - predicted[usable]) / sigma[usable]
+                    uncertainty = {
+                        "status": "diagnostic_only",
+                        "method": "absolute prediction residual divided by supplied response uncertainty",
+                        "rows_with_uncertainties": int(usable.sum()),
+                        "median_absolute_standardized_residual": float(np.median(standardized)),
+                        "fraction_within_one_sigma": float(np.mean(standardized <= 1)),
+                        "fraction_within_two_sigma": float(np.mean(standardized <= 2)),
+                        "used_for_fit_or_acceptance": False,
+                        "limitations": [
+                            "Only response uncertainty is included; predictor uncertainty and covariance are not propagated.",
+                            "This is not a calibrated goodness-of-fit probability or a test of practical significance.",
+                        ],
+                    }
+                else:
+                    uncertainty["reason"] = (
+                        "Fewer than three rows had positive finite response uncertainties."
+                    )
+        record = {
+            "project_id": project_id,
+            "hypothesis_id": identifier,
+            "hypothesis": {
+                key: hypothesis.get(key)
+                for key in (
+                    "relation", "relation_model", "classification",
+                    "title", "source", "origin",
+                )
+            },
+            "prediction": {
+                "equation": hypothesis.get("relation"),
+                "relation_model": hypothesis.get("relation_model"),
+                "origin": hypothesis.get("origin", "project_candidate"),
+                "coefficients_refit": False,
+            },
+            "evidence_class": data_kind,
+            "analysis_class": "computational",
+            "role": "heldout_validation",
+            "partition_usage": {
+                "training": "not used for fitting",
+                "development": "not used for selection",
+                "final_holdout": "fixed equation evaluated on this untouched dataset partition",
+                "independent_dataset_validation": "assessed from dataset provenance and overlap checks",
+            },
+            "dataset": hypothesis_dataset,
+            "validation_method": {
+                "method": "fixed-equation evaluation on a deterministic held-out partition; no fitting or candidate search",
+                "strategy": bundle.validation_strategy,
+                "final_holdout_used_for_selection": False,
+                "threshold": float(accept_err),
+                "seed": int(seed),
+                "threshold_interpretation": (
+                    "Heuristic prediction-error screen, not statistical significance or practical significance."
+                ),
+            },
+            "result": check,
+            "outcome": outcome,
+            "uncertainty": uncertainty,
+            "limitations": list(provenance.get("limitations", [])) + [
+                "A passing held-out screen is not experimental confirmation or proof of a physical law.",
+                "Statistical dependence among observations, sampling bias, and measurement-systematics require expert assessment.",
+                "Dataset coverage is limited to the reported variables and ranges.",
+            ],
+        }
+        record["independence_assessment"] = assess_independence(
+            record, [*project.evidence, *pending]
+        )
+        pending.append(record)
+        results.append({
+            "hypothesis_id": identifier,
+            "relation": hypothesis.get("relation"),
+            "outcome": outcome,
+            "dataset_suitable": check["status"] != "unavailable",
+            "independence": record["independence_assessment"],
+            "result": check,
+        })
+    dataset_record["hypothesis_suitability"] = [
+        {
+            "hypothesis_id": item["hypothesis_id"],
+            "suitable": item["dataset_suitable"],
+            "reason": item["result"].get("reason"),
+            "missing_variables": item["result"].get("missing_variables", []),
+        }
+        for item in results
+    ]
+    validation_run_id = str(uuid.uuid4())
+    for record, result in zip(pending, results):
+        record["validation_run_id"] = validation_run_id
+        record["identity_key"] = evidence_identity(record)
+        record["evidence_id"] = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"phy-discover:{project_id}:{record['identity_key']}"
+        ).hex
+        result["evidence_id"] = record["evidence_id"]
+    validation_runs = list(project.results.get("validation_runs", []))
+    validation_runs.append({
+        "validation_run_id": validation_run_id,
+        "created_at": _utc_now(),
+        "dataset_sha256": digest,
+        "validation_results": results,
+        "notes": notes,
+    })
+    project_results = dict(project.results)
+    project_results["validation_runs"] = validation_runs
+    combined_evidence = [*project.evidence, *pending]
+    conclusion = synthesize_evidence(
+        _project_hypotheses(project, pending), combined_evidence
+    )
+    conclusion["next_useful_investigation"] = _next_useful_investigation(project)
+    repository.update_project(
+        project_id,
+        evidence=combined_evidence,
+        conclusion=conclusion,
+        results=project_results,
+    )
+    return repository.get_project(project_id)
 
 
 def _execute_aether_task(project: ResearchProject, task: ResearchTask,
@@ -1174,7 +1765,8 @@ _active_database = "phy_research.sqlite3"
 def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                          discover=True, providers=None, dataset_cache_dir=None,
                          literature=True, arxiv_query=None, database="phy_research.sqlite3",
-                         seed=42, resume=False) -> ResearchProject:
+                         seed=42, resume=False, dataset=None, units=None,
+                         dataset_provenance=None, outputs=None) -> ResearchProject:
     global _active_database
     from phy_aether import AetherError
 
@@ -1203,7 +1795,8 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
     budget = {
         "max_cycles_per_invocation": int(max_cycles),
         "runtime_seconds_per_invocation": float(runtime_seconds),
-        "discover_datasets": bool(discover),
+        "discover_datasets": bool(discover and dataset is None),
+        "user_dataset_supplied": dataset is not None,
         "literature_metadata": bool(literature),
         "providers": list(providers or []),
         "dataset_cache_dir": str(dataset_cache_dir) if dataset_cache_dir else None,
@@ -1261,7 +1854,11 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                     task_result = _execute_aether_task(project, task, repository, deadline)
                 else:
                     task_result = _execute_computational_task(
-                        project, task, discover, providers, dataset_cache_dir, seed, deadline
+                        project, task, discover, providers, dataset_cache_dir, seed, deadline,
+                        input_dataset=dataset,
+                        input_units=units,
+                        input_provenance=dataset_provenance,
+                        input_outputs=outputs,
                     )
                 prior_results.update(task_result)
                 if task_result.get("dataset"):
@@ -1273,6 +1870,7 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                         or task_result["dataset"].get("provenance", {}).get("data_kind"),
                         "independent": False,
                     })
+                    evidence.extend(_hypothesis_evidence(project_id, task_result))
                 if task_result.get("aether_execution"):
                     evidence.append({
                         "evidence_class": "computational",
@@ -1352,6 +1950,10 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
             "No unsupported discovery or experimental result is claimed."
         )
 
+    hypotheses = _project_hypotheses(project)
+    synthesis = synthesize_evidence(hypotheses, evidence)
+    synthesis["next_useful_investigation"] = _next_useful_investigation(project)
+    synthesis["execution_summary"] = conclusion
     repository.update_project(
         project_id,
         status=status,
@@ -1365,7 +1967,7 @@ def run_research_project(project_id: str, max_cycles=5, runtime_seconds=180,
                 else "no eligible tasks remain"
             ),
         },
-        conclusion={"summary": conclusion, "next_useful_investigation": _next_useful_investigation(project)},
+        conclusion=synthesis,
     )
     return repository.get_project(project_id)
 
@@ -1489,10 +2091,26 @@ def render_project_markdown(project: ResearchProject) -> str:
     lines += ["", "## Datasets and evidence"]
     if project.evidence:
         for evidence in project.evidence:
+            independence = evidence.get("independence_assessment", {})
             lines.append(
-                f"- Evidence class: `{evidence.get('evidence_class', 'unknown')}`; "
-                f"independent: {evidence.get('independent', False)}"
+                f"- Evidence `{evidence.get('evidence_id', 'unassigned')}`: "
+                f"class `{evidence.get('evidence_class', 'unknown')}`, "
+                f"role `{evidence.get('role', 'unclassified')}`, "
+                f"outcome `{evidence.get('outcome', 'not_tested')}`, "
+                f"independence `{independence.get('status', 'unknown')}`"
             )
+            if evidence.get("hypothesis_id"):
+                lines.append(f"  - Hypothesis ID: `{evidence['hypothesis_id']}`")
+            hypothesis = evidence.get("hypothesis")
+            if isinstance(hypothesis, dict) and hypothesis.get("relation"):
+                lines.append(f"  - Hypothesis: `{hypothesis['relation']}`")
+                if hypothesis.get("title"):
+                    lines.append(f"  - Model: {hypothesis['title']}")
+                if hypothesis.get("origin"):
+                    lines.append(f"  - Origin: `{hypothesis['origin']}`")
+                source = hypothesis.get("source")
+                if isinstance(source, dict) and source.get("url"):
+                    lines.append(f"  - Model source: {source['url']}")
             dataset = evidence.get("dataset", {})
             if dataset:
                 provenance = dataset.get("provenance", {})
@@ -1500,11 +2118,26 @@ def render_project_markdown(project: ResearchProject) -> str:
                     "  - "
                     + json.dumps(_json_safe({
                         "source": dataset.get("source"),
+                        "dataset_id": dataset.get("dataset_id"),
                         "sha256": dataset.get("sha256"),
                         "provider": provenance.get("provider"),
-                        "validation": provenance,
+                        "retrieved_at": provenance.get("retrieved_at"),
+                        "attribution": provenance.get("attribution"),
                     }), sort_keys=True)
                 )
+            if independence.get("reason"):
+                lines.append(f"  - Independence assessment: {independence['reason']}")
+            method = evidence.get("validation_method")
+            if method:
+                lines.append(f"  - Validation method: `{json.dumps(_json_safe(method), sort_keys=True)}`")
+            partitions = evidence.get("partition_usage")
+            if partitions:
+                lines.append(f"  - Partition use: `{json.dumps(_json_safe(partitions), sort_keys=True)}`")
+            result = evidence.get("result")
+            if result:
+                lines.append(f"  - Result: `{json.dumps(_json_safe(result), sort_keys=True)}`")
+            for limitation in evidence.get("limitations", []):
+                lines.append(f"  - Limitation: {limitation}")
     else:
         lines.append("- No evidence was retrieved.")
 
@@ -1551,6 +2184,25 @@ def render_project_markdown(project: ResearchProject) -> str:
     lines += [
         "", "## Conclusion",
         project.conclusion.get("summary", "No conclusion has been recorded."),
+        f"- Evidence synthesis status: `{project.conclusion.get('status', 'not assessed')}`",
+        f"- Independent evidence records counted: `{project.conclusion.get('independent_evidence_count', 0)}`",
+    ]
+    for item in project.conclusion.get("per_hypothesis", []):
+        lines.append(
+            f"- Hypothesis `{item.get('hypothesis_id')}`: "
+            f"`{item.get('status')}` — {item.get('explanation')}"
+        )
+    if project.conclusion.get("supporting_evidence_ids"):
+        lines.append(
+            "- Supporting evidence IDs: "
+            + ", ".join(f"`{item}`" for item in project.conclusion["supporting_evidence_ids"])
+        )
+    if project.conclusion.get("contradicting_evidence_ids"):
+        lines.append(
+            "- Contradicting evidence IDs: "
+            + ", ".join(f"`{item}`" for item in project.conclusion["contradicting_evidence_ids"])
+        )
+    lines += [
         "",
         "### Next useful investigation",
         project.conclusion.get(
@@ -1564,6 +2216,8 @@ def render_project_markdown(project: ResearchProject) -> str:
         "- arXiv metadata was not interpreted as a reviewed scientific paper.",
         "- Catalogue, derived, and simulated data are not independent experimental confirmation.",
         "- A proposed experiment is not an actual performed experiment.",
+        "- Independence assessments identify traceable source/observation overlap; they do not prove statistical independence.",
+        "- A supported evidence synthesis is not a claim of discovery or a new physical law.",
     ]
     return "\n".join(lines).rstrip() + "\n"
 
