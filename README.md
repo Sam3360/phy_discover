@@ -239,6 +239,32 @@ completion assertions, attempts, outcomes, sources, evidence, and conclusion sta
 autonomous loop is bounded by cycles and runtime, recovers interrupted tasks, blocks dependent
 tasks when evidence fails, and writes versioned Markdown and JSON reports.
 
+### Literature metadata discovery
+
+The knowledge command can retrieve metadata-only references from arXiv, Crossref, and OpenAlex:
+
+```bash
+phy-discover knowledge "river discharge gage height" \
+  --providers arxiv crossref openalex
+```
+
+These providers return citation metadata and, where supplied, abstracts. The reports clearly
+mark all returned records as unreviewed and metadata-only: retrieving metadata is not a full
+paper review or extraction of scientific claims. Provider failures are reported separately and
+do not fabricate missing sources.
+
+### Reproducible mock end-to-end example
+
+The repository includes a deterministic USGS-shaped demonstration that exercises question
+analysis, task persistence, literature metadata boundaries, competing-hypothesis analysis,
+evidence synthesis, and Markdown/JSON reporting without network access:
+
+```bash
+python examples/river_project_demo.py
+```
+
+The fixture is mock data, not a USGS observation or independent experimental confirmation.
+
 The research task searches local sourced knowledge and optional arXiv metadata. arXiv metadata
 is recorded as unreviewed metadata only, not a reviewed scientific conclusion. The
 computational task reuses the existing dataset registry and discovery engine. The simulation

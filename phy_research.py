@@ -30,6 +30,7 @@ import numpy as np
 
 import phy_discover as engine
 import phy_datasets as datasets
+from phy_literature import search_literature
 
 
 class RuntimeBudgetExhausted(RuntimeError):
@@ -4452,6 +4453,12 @@ def main(argv=None):
     knowledge.add_argument("--field", default="all")
     knowledge.add_argument("--db", default="phy_research.sqlite3")
     knowledge.add_argument("--arxiv", action="store_true", help="also retrieve arXiv metadata (network required)")
+    knowledge.add_argument(
+        "--providers",
+        nargs="+",
+        choices=["arxiv", "crossref", "openalex"],
+        help="literature metadata providers to search (network required)",
+    )
     knowledge.add_argument("--concepts", action="store_true",
                            help="include sourced concepts and their attributed relations")
     knowledge_import = knowledge.add_mutually_exclusive_group()
@@ -4674,6 +4681,14 @@ def main(argv=None):
                                             default=True)
     project_question_discovery.add_argument("--no-discover", dest="discover", action="store_false")
     project_question.set_defaults(discover=True)
+    project_question_literature = project_question.add_mutually_exclusive_group()
+    project_question_literature.add_argument(
+        "--literature", dest="literature", action="store_true", default=True,
+    )
+    project_question_literature.add_argument(
+        "--no-literature", dest="literature", action="store_false",
+    )
+    project_question.set_defaults(literature=True)
     project_question.add_argument("--json", action="store_true")
     project_actions.add_parser("list", help="list saved projects").add_argument(
         "--db", default="phy_research.sqlite3",
@@ -4703,6 +4718,14 @@ def main(argv=None):
                                           default=True)
     project_resume_discovery.add_argument("--no-discover", dest="discover", action="store_false")
     project_resume.set_defaults(discover=True)
+    project_resume_literature = project_resume.add_mutually_exclusive_group()
+    project_resume_literature.add_argument(
+        "--literature", dest="literature", action="store_true", default=True,
+    )
+    project_resume_literature.add_argument(
+        "--no-literature", dest="literature", action="store_false",
+    )
+    project_resume.set_defaults(literature=True)
     project_resume.add_argument("--json", action="store_true")
     project_validate = project_actions.add_parser(
         "validate",
@@ -4833,6 +4856,7 @@ def main(argv=None):
                 discover=args.discover,
                 providers=args.provider,
                 dataset_cache_dir=args.dataset_cache_dir,
+                literature=args.literature,
                 database=args.db,
                 seed=args.seed,
                 **project_input_options(),
@@ -4959,6 +4983,7 @@ def main(argv=None):
                 discover=args.discover,
                 providers=args.provider,
                 dataset_cache_dir=args.dataset_cache_dir,
+                literature=args.literature,
                 database=args.db,
                 seed=args.seed,
                 resume=True,
@@ -5012,13 +5037,32 @@ def main(argv=None):
                 _print_concept(concept, repo.concept_relations(concept["id"]))
             print(f"{len(concepts)} local concept record(s).")
         print(f"{len(claims)} local equation record(s); these are not a complete literature search.")
-        if args.arxiv:
+        if args.arxiv or args.providers:
+            providers = args.providers or ["arxiv"]
             try:
-                metadata = ArxivSearch().search(args.query or args.field)
+                metadata = search_literature(
+                    args.query or args.field,
+                    max_results=10,
+                    providers=providers,
+                )
                 for paper in metadata["papers"]:
-                    print(f"arXiv metadata: {paper['title']} — {paper['url']}")
-            except (urllib.error.URLError, TimeoutError, ET.ParseError) as exc:
-                print(f"arXiv unavailable: {exc}", file=sys.stderr)
+                    identifiers = ", ".join(
+                        f"{key}:{value}"
+                        for key, value in paper.get("identifiers", {}).items()
+                        if value
+                    )
+                    print(
+                        f"{paper['source']} metadata: {paper['title']} — "
+                        f"{paper['url']} [{identifiers or 'no identifier'}]"
+                    )
+                for error in metadata["errors"]:
+                    print(
+                        f"{error['provider']} unavailable: {error['error']}",
+                        file=sys.stderr,
+                    )
+                print(metadata["review_note"])
+            except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError) as exc:
+                print(f"Literature metadata unavailable: {exc}", file=sys.stderr)
                 return 2
         return 0
 
