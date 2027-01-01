@@ -1559,13 +1559,13 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         },
         "research_memory": {
             "path": memory_path,
-            "updated": bool(memory is not None and not non_independent_data),
+            "updated": bool(memory_path and not non_independent_data),
             "reason": (
                 "Findings from explicitly non-independent evidence are not committed to discovery memory."
                 if non_independent_data else
                 "Validated discoveries and falsifications are persisted by the formula engine."
-                if memory is not None else
-                "No persistent memory was configured."
+                if memory_path else
+                "No persistent memory file was configured."
             ),
         },
         "limitations": [
