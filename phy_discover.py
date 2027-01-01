@@ -3959,6 +3959,9 @@ def autopilot(args, mem_path):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("knowledge", "research"):
+        from phy_research import main as research_main
+        return research_main(sys.argv[1:])
     ap = argparse.ArgumentParser(
         description="phy_discover: find hidden relationships in data, or run an autonomous agent "
                     "that designs its own experiments.")

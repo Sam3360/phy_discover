@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "phy-discover"
 version = "0.1.0"
-description = "Computational physics relationship discovery from experimental data"
+description = "Computational physics relationship discovery and reproducible research"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -15,4 +15,4 @@ dependencies = ["numpy>=1.23"]
 phy-discover = "phy_discover:main"
 
 [tool.setuptools]
-py-modules = ["phy_discover"]
+py-modules = ["phy_discover", "phy_research"]

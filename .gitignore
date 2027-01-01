@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+phy_research.sqlite3
+phy_memory.json
+phy_report.md
+phy_report.json
+phy_next_experiments_*.csv
+phy_research_*.md
+phy_research_*.json
