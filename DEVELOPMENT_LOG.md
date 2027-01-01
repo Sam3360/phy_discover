@@ -1,5 +1,49 @@
 # Development log
 
+## Independent review follow-up and remote dataset adapter
+
+### Review outcome
+
+- Independent review verdict for commit `0b4546f`: **CONDITIONALLY READY**.
+- Confirmed defects fixed in this increment:
+  - A failure while selecting evidence aborted the whole autonomous invocation and left the task and
+    run marked `running`; selection is now handled per task and recorded as a failed task.
+  - Follow-up tasks excluded the parent file-set digest only, so adding a new CSV could make the
+    follow-up reuse parent files as new evidence. Selection now excludes parent file paths and
+    per-file digests, and the test suite verifies that only the new file is used.
+  - Task dequeue was a read-then-write sequence. `claim_autonomous_task` now moves a queued task to
+    running atomically and increments attempts only when the claim succeeds.
+  - Transient network failures during NASA retrieval were returned as ordinary inconclusive
+    reports and were never retried. Network/HTTP failures during URL retrieval and an unavailable
+    NASA retrieval now mark the task retryable; resume retries once.
+  - Deadline checks were absent while scanning local datasets. The scan now checks the deadline
+    and returns the task to the queue when time runs out.
+  - Individual investigation Markdown did not show the evidence class, caller-declared provenance,
+    independence status, or a simulation warning. These are now printed in every report, and
+    `source_label` makes the dataset source line explicit.
+  - Report files are written through a temporary file and `os.replace` to avoid partial files.
+  - Duplicate CSV headers are now detected from the raw header row before loading.
+- Review findings left open as limitations: no broad institutional data-search adapter or full
+  literature claim extraction; follow-up generation still uses the report's missing-evidence text
+  when no testable question exists; model comparison and experiment ranking remain heuristic.
+
+### Added capability
+
+- `research autonomous --dataset-url URL` (repeatable, HTTPS only, 20 MB limit) retrieves
+  user-supplied CSV files, matches headers and units to claim variables, records URL, retrieval
+  time, and raw SHA-256, and saves the input snapshot. Content stays labelled
+  `user_provided_unclassified`; no URL is guessed or searched.
+- Tests added in `tests/test_autonomous.py`: selection failure handling, atomic task claim,
+  follow-up parent-file exclusion, mocked remote CSV retrieval and provenance, retry-once remote
+  failure behaviour, and evidence-class lines in investigation Markdown.
+
+### Verified
+
+- `python -m unittest discover -s tests` passes: 54 tests on Python 3.12.3 with NumPy 2.6.0.
+- `python -m py_compile phy_discover.py phy_research.py` succeeds.
+- Remote retrieval is tested with a mocked `urlopen` response only; no live external dataset was
+  retrieved in this environment.
+
 ## Autonomous research queue milestone
 
 ### Implemented
@@ -45,7 +89,8 @@
 
 ### Verified
 
-- `python -m unittest discover -s tests` passes: 48 tests on Python 3.12.3 with NumPy 2.6.0.
+- `python -m unittest discover -s tests` passed: 48 tests on Python 3.12.3 with NumPy 2.6.0 at
+  the time of that milestone (now 54 after the review follow-up).
 - `python -m py_compile phy_discover.py phy_research.py` succeeds.
 - CLI help for `research autonomous` lists the field/question/resume/data/simulation/cycle/
   runtime/output/verbose options.
