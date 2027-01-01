@@ -250,6 +250,74 @@ Project reports distinguish candidate equations, catalogue/observed data, simula
 proposed experiments, independent evidence, limitations, and the next useful investigation.
 An inconclusive project or blocked task is a valid result.
 
+#### Independent validation and evidence synthesis
+
+Project evidence is retained in an append-only SQLite ledger and linked to the unchanged
+hypothesis equation. Initial candidate-search data are recorded as development evidence, not as
+independent support. An unsuccessful local knowledge or metadata search is recorded as an explicit
+source-coverage gap; it is not evidence that relevant literature does not exist and does not block
+analysis of a user-supplied dataset. To test saved equations on a new local dataset, first create a
+provenance JSON file with a truthful source citation and evidence class:
+
+```json
+{
+  "citation": "<dataset title and source organization>",
+  "url": "<original HTTPS dataset URL>",
+  "data_kind": "observed",
+  "independent_validation": true,
+  "independence_reason": "<documented basis for separate observations>",
+  "dataset_id": "<source dataset identifier>"
+}
+```
+
+Omit `independent_validation` when its basis is unknown; `false` explicitly marks dependent
+evidence. The validator also compares dataset hashes, source identity, optional `observation_ids`,
+and canonical row fingerprints. Matching identities or observations are not independent.
+Unknown lineage or incomplete overlap evidence stays unknown and cannot support a conclusion.
+The caller's independence assertion is provenance metadata, not an automated certification.
+
+Run fixed-coefficient validation without fitting or selecting new models on the validation data:
+
+```bash
+phy-discover research project validate PROJECT_ID \
+  --dataset independent.csv --units units.json --provenance provenance.json \
+  --db phy_research.sqlite3 --out-dir research/
+```
+
+If the development run found only a curated catalog equation and no new candidate, that saved
+fixed equation is still eligible for held-out evaluation. Its origin remains identified as a
+known model; a passing check is not promoted to a new discovery.
+
+Use `--uncertainties uncertainties.json` to record response-variable 1-sigma arrays aligned with
+the CSV rows. The uncertainty calculation is a diagnostic only; it does not change fit acceptance
+or establish statistical significance. The validation run and each hypothesis result are
+recoverable from the project database and appear in both report formats.
+
+Synthesis reports `supported`, `partially_supported`, `contradicted`, `inconclusive`,
+`insufficient_independent_evidence`, or `not_testable`. A supported status requires two or more
+distinct independent observed/experimental datasets; a single supporting dataset is partial
+support. Contradictions are retained and can make the overall conclusion inconclusive. The
+threshold is a prediction-error screen, not a significance test or calibrated confidence score.
+Independence here means documented source/observation non-overlap; it does not prove statistical
+independence. Computational, catalogue, simulated, and Aether results do not qualify as
+independent observational/experimental support. Even a supported synthesis is not a discovery
+claim or a new physical law.
+
+The pinned CMS example below exercises question → known fixed prediction → untouched file
+partition → persistent validation → synthesis using locally downloaded public CMS 2010 dimuon
+records distributed with the University of Padua MAPD2021 course materials:
+
+```bash
+python examples/cern_dimuon_project_validation.py \
+  data_0.json data_1.json --db cms-project.sqlite3 --out-dir cms-project-report/
+```
+
+Both files must be `data_*.json` records from the same pinned source revision (not `mc_*.json`).
+The example deliberately concludes **insufficient independent evidence**: the tested invariant
+mass squared is algebraically derived from the same four-momentum values, and the two files are
+partitions of one dataset. It demonstrates the system refusing to overstate an exact consistency
+check as independent experimental support.
+
 ### Optional Aether computational integration
 
 The optional adapter reuses Aether's existing authenticated local API for its registered
