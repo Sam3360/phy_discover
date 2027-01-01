@@ -144,7 +144,10 @@ phy-discover research continue RUN_ID --source nasa-exoplanets
 The optional NASA Exoplanet Archive integration retrieves catalogued period, semi-major-axis,
 and stellar-mass columns through its public TAP endpoint. `--arxiv-query QUERY` optionally
 retrieves arXiv metadata; it does not read or interpret paper claims. Network failures are
-recorded and do not become evidence. For local data, pass `--dataset data.csv` and, when known,
+recorded; if a prior successful NASA run has a saved input snapshot, that cached dataset can be
+used as an explicitly labelled fallback. Its original retrieval time and source run are preserved,
+and reports state that no live refresh occurred. Without a usable cache, the result stays
+inconclusive. For local data, pass `--dataset data.csv` and, when known,
 `--units units.json` (a JSON map from column name to unit, e.g.
 `{"F":"N","m":"kg","a":"m/s^2"}`). Catalog matching is enabled only for documented variable
 names and matching declared units; otherwise the catalog is context, not a match oracle.

@@ -7,7 +7,10 @@
 - Added an offline SQLite catalog of selected physics equations with source links, field,
   variables, units, assumptions, conditions, and versioned claim records.
 - Added optional NASA Exoplanet Archive TAP retrieval and arXiv metadata retrieval. External
-  results retain provenance; paper metadata is not treated as a reviewed scientific claim.
+  results retain provenance; paper metadata is not treated as a reviewed scientific claim. NASA
+  retrieval can explicitly reuse the latest locally saved successful dataset snapshot after a
+  network failure, preserving its original retrieval time and source run rather than implying a
+  live refresh.
 - Connected the existing formula-discovery engine to a reproducible investigation workflow with
   saved datasets/snapshots, source digests, held-out validation, persistent history, and Markdown
   and JSON exports.
@@ -35,14 +38,15 @@
 
 ### Verified
 
-- The full test suite passes: 30 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 31 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, provenance-aware memory reuse/commit safeguards, and competing-model
   setting ranking. These are implementation tests, not experimental evidence.
 - The NASA client and Kepler path are tested using mocked data only. Catalog-parameter agreement
   is explicitly not called independent validation because semi-major-axis entries may be derived
-  from the tested relationship.
+  from the tested relationship. A controlled offline-cache fixture verifies stale-cache attribution;
+  it does not represent actual NASA data.
 - A live NASA retrieval attempt could not resolve the external endpoint in this environment. No
   actual NASA data or paper metadata were retrieved, and no empirical discovery is claimed.
 

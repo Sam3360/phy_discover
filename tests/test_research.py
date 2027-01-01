@@ -130,6 +130,58 @@ class KnowledgeBaseTests(unittest.TestCase):
                             and event["status"] == "unavailable"
                             for event in report["events"]))
 
+    def test_nasa_network_failure_uses_and_labels_saved_dataset_cache(self):
+        from urllib.error import URLError
+
+        rng = np.random.default_rng(882)
+        a = np.exp(rng.uniform(np.log(0.1), np.log(8), 45))
+        mass = np.exp(rng.uniform(np.log(0.4), np.log(2), 45))
+        data = {"P": 365.2568983 * np.sqrt(a**3 / mass), "a": a, "M": mass}
+        source_info = {
+            "source": "NASA Exoplanet Archive synthetic cache fixture, not live data",
+            "source_type": "nasa_exoplanet_archive",
+            "url": "memory://cached-fixture",
+            "retrieved_at": "fixture time",
+            "rows": len(a),
+            "columns": {"P": "day", "a": "AU", "M": "solar mass"},
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "research.sqlite3"
+            with patch.object(NasaExoplanetArchive, "fetch", return_value=(data, source_info)):
+                original = run_investigation(
+                    "Test cached exoplanet data.", field="astrophysics",
+                    source="nasa-exoplanets", database=db, seed=5,
+                )
+            with patch.object(NasaExoplanetArchive, "fetch", side_effect=URLError("offline")):
+                cached = run_investigation(
+                    "Test cached exoplanet data.", field="astrophysics",
+                    source="nasa-exoplanets", database=db, seed=5,
+                )
+                cached_again = run_investigation(
+                    "Test cached exoplanet data.", field="astrophysics",
+                    source="nasa-exoplanets", database=db, seed=5,
+                )
+
+        retrieval = next(event for event in cached["events"]
+                         if event["stage"] == "evidence_retrieval")
+        self.assertEqual(retrieval["status"], "cached_fallback")
+        self.assertEqual(cached["dataset"]["sha256"], original["dataset"]["sha256"])
+        self.assertTrue(cached["dataset"]["provenance"]["cache_fallback"])
+        self.assertEqual(
+            cached["dataset"]["provenance"]["cached_from_investigation"], original["id"]
+        )
+        self.assertEqual(cached["dataset"]["provenance"]["retrieved_at"], "fixture time")
+        self.assertTrue(any("archive was not refreshed" in note for note in cached["notes"]))
+        self.assertFalse(cached["validation"]["independent_dataset_validation"])
+        self.assertEqual(
+            cached_again["dataset"]["provenance"]["cached_from_investigation"], original["id"]
+        )
+        self.assertEqual(
+            cached_again["dataset"]["provenance"]["cache_reused_from_investigation"],
+            cached["id"],
+        )
+
     def test_nasa_source_rejects_unsupported_response_before_network_access(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch("urllib.request.urlopen", side_effect=AssertionError("network must not run")):

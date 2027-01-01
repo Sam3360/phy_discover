@@ -558,6 +558,28 @@ class ResearchRepository:
                              (run_id,)).fetchone()
         return json.loads(row["report_json"]) if row else None
 
+    def latest_cached_dataset(self, source_type):
+        source_markers = {
+            "nasa_exoplanet_archive": "NASA Exoplanet Archive",
+        }
+        source_marker = source_markers.get(source_type)
+        if source_marker is None:
+            return None
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT report_json FROM investigations WHERE dataset_source LIKE ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 100",
+                (f"%{source_marker}%",),
+            ).fetchall()
+        for row in rows:
+            report = json.loads(row["report_json"])
+            dataset = report.get("dataset", {})
+            provenance = dataset.get("provenance", {})
+            snapshot = dataset.get("snapshot")
+            if provenance.get("source_type") == source_type and snapshot:
+                return report
+        return None
+
 
 class ArxivSearch:
     """Optional arXiv Atom API client; results are references, never extracted claims."""
@@ -1084,7 +1106,36 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
             notes.append(f"NASA Exoplanet Archive retrieval unavailable: {exc}")
             events.append({"stage": "evidence_retrieval", "status": "unavailable",
                            "detail": notes[-1]})
-            notify("evidence", notes[-1])
+            cached = repo.latest_cached_dataset("nasa_exoplanet_archive")
+            if cached:
+                cached_dataset = _restore_snapshot(cached.get("dataset", {}).get("snapshot", {}))
+                if cached_dataset:
+                    dataset = cached_dataset
+                    source_info = dict(cached["dataset"].get("provenance", {}))
+                    original_source = source_info.get(
+                        "original_source", source_info.get("source", "NASA archive")
+                    )
+                    source_info["original_source"] = original_source
+                    source_info["source"] = f"cached snapshot: {original_source}"
+                    source_info["cache_fallback"] = True
+                    source_info["cache_used_at"] = _utc_now()
+                    source_info.setdefault("cached_from_investigation", cached["id"])
+                    source_info["cache_reused_from_investigation"] = cached["id"]
+                    fallback_note = (
+                        f"Using cached NASA data originally retrieved in investigation "
+                        f"{source_info['cached_from_investigation']} via saved snapshot "
+                        f"{cached['id']} "
+                        f"(retrieved {source_info.get('retrieved_at', 'at an unknown time')}); "
+                        "the archive was not refreshed."
+                    )
+                    notes.append(fallback_note)
+                    events[-1]["status"] = "cached_fallback"
+                    events[-1]["detail"] = f"{notes[0]} {fallback_note}"
+                    notify("evidence", events[-1]["detail"])
+                else:
+                    notify("evidence", notes[-1])
+            else:
+                notify("evidence", notes[-1])
     elif source:
         raise ValueError(f"Unsupported evidence source: {source}")
     if dataset is not None and source_info is None and inherited_provenance:
