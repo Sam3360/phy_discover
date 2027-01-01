@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from phy_research import render_markdown, run_investigation
+from phy_research import ResearchRepository, render_markdown, run_investigation
 
 
 _COMMIT = "df42c4f61b89e358e3033f355a96ca5c02f4838e"
@@ -86,6 +86,92 @@ def prepare_dataset(paths):
     return {name: np.asarray(values, dtype=float) for name, values in columns.items()}, provenance
 
 
+def mass_histogram(columns, lower=70.0, upper=115.0, bin_width=0.5):
+    mass = np.sqrt(np.asarray(columns["M2"], dtype=float))
+    edges = np.arange(lower, upper + bin_width / 2, bin_width)
+    counts, edges = np.histogram(mass, bins=edges)
+    peak_index = int(np.argmax(counts))
+    peak_count = int(counts[peak_index])
+    return {
+        "variable": "dimuon invariant mass",
+        "unit": "GeV",
+        "range": [float(edges[0]), float(edges[-1])],
+        "bin_width": float(bin_width),
+        "total_events": int(mass.size),
+        "events_in_range": int(counts.sum()),
+        "peak_bin_center": (
+            float((edges[peak_index] + edges[peak_index + 1]) / 2)
+            if peak_count else None
+        ),
+        "peak_bin_count": peak_count,
+        "bin_edges": edges.tolist(),
+        "counts": counts.astype(int).tolist(),
+    }
+
+
+def render_mass_histogram_svg(summary):
+    width, height = 800, 450
+    left, right, top, bottom = 78, 28, 48, 72
+    plot_width = width - left - right
+    plot_height = height - top - bottom
+    counts = summary["counts"]
+    maximum = max(counts, default=0)
+    y_max = max(1, int(math.ceil(maximum / 5) * 5))
+    edges = summary["bin_edges"]
+    bar_width = plot_width / len(counts)
+    bars = []
+    for index, count in enumerate(counts):
+        x = left + index * bar_width
+        bar_height = count / y_max * plot_height
+        y = top + plot_height - bar_height
+        bars.append(
+            f'<rect x="{x:.2f}" y="{y:.2f}" width="{bar_width + 0.4:.2f}" '
+            f'height="{bar_height:.2f}" fill="#2878b5"/>'
+        )
+
+    y_ticks = range(0, y_max + 1, max(1, y_max // 5))
+    grid = []
+    for tick in y_ticks:
+        y = top + plot_height - tick / y_max * plot_height
+        grid.append(
+            f'<line x1="{left}" y1="{y:.2f}" x2="{left + plot_width}" '
+            f'y2="{y:.2f}" stroke="#d8dee8"/>'
+            f'<text x="{left - 10}" y="{y + 4:.2f}" text-anchor="end" '
+            f'font-size="12">{tick}</text>'
+        )
+
+    x_ticks = []
+    step = max(1, round(5 / summary["bin_width"]))
+    for index in range(0, len(counts) + 1, step):
+        x = left + index * bar_width
+        x_ticks.append(
+            f'<line x1="{x:.2f}" y1="{top + plot_height}" '
+            f'x2="{x:.2f}" y2="{top + plot_height + 5}" stroke="#222"/>'
+            f'<text x="{x:.2f}" y="{top + plot_height + 23}" text-anchor="middle" '
+            f'font-size="12">{edges[index]:g}</text>'
+        )
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="Selected dimuon invariant-mass histogram">'
+        '<rect width="100%" height="100%" fill="white"/>'
+        '<text x="400" y="25" text-anchor="middle" font-size="17">'
+        'Selected dimuon invariant-mass distribution</text>'
+        + "".join(grid)
+        + "".join(bars)
+        + f'<line x1="{left}" y1="{top + plot_height}" x2="{left + plot_width}" '
+        f'y2="{top + plot_height}" stroke="#222"/>'
+        + "".join(x_ticks)
+        + f'<text x="{left + plot_width / 2:.2f}" y="{height - 20}" '
+        'text-anchor="middle" font-size="14">Invariant mass (GeV)</text>'
+        + f'<text x="20" y="{top + plot_height / 2:.2f}" '
+        'transform="rotate(-90 20 ' + f'{top + plot_height / 2:.2f})" '
+        'text-anchor="middle" font-size="14">Events / 0.5 GeV</text>'
+        '</svg>'
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -111,9 +197,39 @@ def main(argv=None):
         parser.error(str(exc))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    histogram = mass_histogram(dataset)
+    svg_name = f"phy_research_{report['id']}_invariant_mass.svg"
+    report["visualizations"] = [{
+        "type": "histogram",
+        "title": "Selected dimuon invariant-mass distribution",
+        "file": svg_name,
+        "description": (
+            "Descriptive 0.5 GeV histogram of selected opposite-sign dimuon records; "
+            "this is not a background-subtracted significance analysis."
+        ),
+        "summary": histogram,
+    }]
+    ResearchRepository(args.db).save_investigation(report)
+    svg_path = args.out_dir / svg_name
+    svg_path.write_text(render_mass_histogram_svg(histogram), encoding="utf-8")
     markdown_path = args.out_dir / f"phy_research_{report['id']}.md"
     json_path = args.out_dir / f"phy_research_{report['id']}.json"
-    markdown_path.write_text(render_markdown(report), encoding="utf-8")
+    markdown = render_markdown(report)
+    markdown += (
+        "\n## Descriptive visualization\n\n"
+        f"![Selected dimuon invariant-mass distribution]({svg_name})\n\n"
+        f"Histogram range: {histogram['range'][0]:g}–{histogram['range'][1]:g} GeV; "
+        f"bin width: {histogram['bin_width']:g} GeV; "
+        f"{histogram['events_in_range']} of {histogram['total_events']} selected events "
+        "fall in range.\n"
+    )
+    if histogram["peak_bin_center"] is not None:
+        markdown += (
+            f"The largest bin is centered at {histogram['peak_bin_center']:g} GeV "
+            f"with {histogram['peak_bin_count']} events. This descriptive count is not "
+            "a resonance-significance estimate.\n"
+        )
+    markdown_path.write_text(markdown, encoding="utf-8")
     json_path.write_text(
         json.dumps(report, indent=2, sort_keys=True, allow_nan=False), encoding="utf-8"
     )
@@ -123,7 +239,7 @@ def main(argv=None):
         "The tested mass squared is derived from these same momenta; this is a consistency "
         "demonstration, not independent validation or a new discovery."
     )
-    print(f"Saved {markdown_path} and {json_path}; run ID {report['id']}")
+    print(f"Saved {markdown_path}, {json_path}, and {svg_path}; run ID {report['id']}")
     return 0
 
 

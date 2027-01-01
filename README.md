@@ -211,7 +211,9 @@ The example preserves raw-file hashes and selection/provenance metadata, then ru
 workflow on four-momentum components and the calculated invariant mass squared. Because the mass
 is derived from those same components, the result is deliberately classified as a consistency
 check, not independent validation or a new discovery. The mirror does not identify a specific CERN
-record; this example is not a substitute for a full detector/systematics analysis.
+record; this example is not a substitute for a full detector/systematics analysis. It writes an SVG
+invariant-mass histogram beside the Markdown and JSON reports; the plotted peak is descriptive and
+is not a background-subtracted significance result.
 
 ## What it can find
 

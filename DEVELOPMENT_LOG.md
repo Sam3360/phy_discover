@@ -26,10 +26,12 @@
 - Added caller-supplied citation and independence metadata for local datasets; reports preserve it,
   and data explicitly marked as derived produce consistency-only classifications. Experiment
   design is blocked for evidence explicitly marked non-independent to avoid circular proposals.
+- The pinned CMS dimuon example includes a reproducible descriptive SVG histogram with counts,
+  binning, and an explicit caveat that the visualization is not a significance analysis.
 
 ### Verified
 
-- The full test suite passes: 29 tests on Python 3.12.3 with NumPy 2.6.0.
+- The full test suite passes: 30 tests on Python 3.12.3 with NumPy 2.6.0.
 - Controlled software fixtures exercise mechanics, electromagnetism, thermodynamics, model
   mismatch reporting, exploratory residual-association leads, noise-only inconclusive outcomes,
   research persistence, and competing-model setting ranking. These are implementation tests, not
@@ -50,13 +52,14 @@
   opposite-charge selection and four-momentum invariant-mass calculation.
 - Across `data_0.json` through `data_9.json`, the documented selection yielded 9,887 dimuon
   records from 25,000 event rows. A 0.5 GeV histogram over 70–115 GeV peaked at 90.75 GeV with
-  151 events in the peak bin; the first and last five file partitions peaked at 90.75 and
-  91.75 GeV, respectively. The 80–100 GeV window contained 1,873 selected events.
+  151 events in the peak bin and included 2,115 events in range; the first and last five file
+  partitions peaked at 90.75 and 91.75 GeV, respectively. The 80–100 GeV window contained 1,873
+  selected events.
 - The raw ten-file content digest was
   `03be4e22283c4aafa961269ae8b21e9f2e7c035895fa78d11b9d6088afadf230`.
 - Ran `examples/cern_dimuon_investigation.py` through the integrated investigation API, producing
-  saved Markdown/JSON reports and a reproducible snapshot of 9,887 selected events. The transformed
-  dataset digest is
+  saved Markdown/JSON reports, an SVG mass histogram, and a reproducible snapshot of 9,887 selected
+  events. The transformed dataset digest is
   `39283256ea5a50cc13ded0ff8a0396654efa66a7a8a4e0279cbfce28d5ade440`.
 - The sourced invariant-mass equation was dimensionally consistent and had zero held-out
   prediction error, but the report correctly classified it as
@@ -80,6 +83,7 @@
 - Experiment proposals are not instrument-aware, and no physical experiment has been run.
 - Autonomous investigations can be started and continued manually; there is no background
   scheduler or durable unattended research queue.
-- Reports do not yet include generated plots or PDF output. Broad real-data benchmarks and the
+- General investigation reports do not yet generate plots; the pinned CMS example includes only a
+  descriptive histogram, and PDF output is unavailable. Broad real-data benchmarks and the
   requested end-to-end demonstration with traceable, independent experimental evidence remain
   outstanding pending access to suitable data and network retrieval.

@@ -8,7 +8,11 @@ from unittest.mock import patch
 import numpy as np
 
 import phy_discover as engine
-from examples.cern_dimuon_investigation import prepare_dataset as prepare_cern_dimuons
+from examples.cern_dimuon_investigation import (
+    mass_histogram,
+    prepare_dataset as prepare_cern_dimuons,
+    render_mass_histogram_svg,
+)
 from phy_research import (
     ArxivSearch,
     NasaExoplanetArchive,
@@ -57,6 +61,16 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertEqual(len(provenance["raw_files_sha256"]), 64)
         self.assertFalse(provenance["independent_validation"])
         self.assertIn("same total four-momentum", provenance["independence_reason"])
+
+    def test_cern_example_histogram_is_descriptive_and_reproducible(self):
+        histogram = mass_histogram({"M2": np.square([90.1, 90.2, 91.1, 120.0])})
+        svg = render_mass_histogram_svg(histogram)
+
+        self.assertEqual(histogram["events_in_range"], 3)
+        self.assertEqual(histogram["peak_bin_center"], 90.25)
+        self.assertEqual(histogram["peak_bin_count"], 2)
+        self.assertIn("Invariant mass (GeV)", svg)
+        self.assertIn("Events / 0.5 GeV", svg)
 
     def test_in_memory_database_is_supported(self):
         repo = ResearchRepository(":memory:")
