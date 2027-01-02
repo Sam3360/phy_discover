@@ -4,17 +4,17 @@
 
 ### Implemented
 
-- `phy_project.py`: typed, extensible task-type registry with completion criteria (research,
+- `phy_workflow_project.py`: typed, extensible task-type registry with completion criteria (research,
   computational, simulation, experimental), SQLite project/task/dependency/event store,
   dependency-ordered bounded execution, atomic task claims, interruption recovery, retry limits,
   budget requeueing, project metadata/blocked-task reopening, question analysis, and a
   16-section Markdown report. Experimental completion requires explicitly independent observed or
   published evidence; computational/simulated evidence and downloaded datasets never satisfy it.
-- `phy_knowledge_graph.py`: persistent typed nodes/edges with mandatory provenance and
+- `phy_knowledge_graph.py`: persistent typed nodes/edges (separate graph tables alongside existing `phy_knowledge.py`, connected by ingestion of curated repository claims and workflow projects) with mandatory provenance and
   explanation, confidence, verification status and search/neighbour/export APIs. Ingestion
   helpers connect catalogue claims, papers, extracted claims, equations, variables, datasets,
   decisions and projects. Automatic extraction is marked `automatically_extracted`.
-- `phy_literature.py`: arXiv metadata search, accessible HTML/plain-text full-text retrieval
+- `phy_literature_engine.py`: deep literature analysis building on the existing `phy_literature.py` arXiv metadata search, with accessible HTML/plain-text full-text retrieval
   (arXiv HTML/ar5iv; abstract redirects are rejected rather than counted as full text), HTML to
   text, section/sentence splitting, rule-based extraction of claims, equations, methods,
   limitations, assumptions, uncertainties, statistics and conclusions, plus cautious
@@ -41,10 +41,11 @@
   follow-up question generation, persistence/resumption, knowledge graph ingestion and
   Markdown/JSON report writing (including linked investigation reports).
 - CLI: `discover domain`, `graph search|show|neighbors|stats|contradictions|export`,
-  `models list|run|from-question`, `research question|resume|projects|project` in
+  `models list|run|from-question`, `workflow question|resume|projects|project` in
   `phy_research.py`/`phy_cli_extra.py`, routed through `phy_discover.py`.
 - Tests added in `tests/test_models.py`, `tests/test_project.py`,
-  `tests/test_literature_graph.py`, `tests/test_autonomous_discovery.py`, `tests/test_workflow.py` covering
+  `tests/test_literature_graph.py`, `tests/test_autonomous_discovery.py`, `tests/test_workflow.py`
+  (plus `tests/test_workflow_project.py` for the workflow store) covering
   numerical accuracy, dimensional/unsupported checks, persistence, scheduling, interruption and
   resume, retries, task-type extensibility, evidence independence, literature extraction and
   comparison, graph provenance, contradiction/gap/question/ranking behaviour, and mocked
@@ -52,8 +53,9 @@
 
 ### Verified
 
-- `python -m unittest discover -s tests` passes: 106 tests (104 run, 2 existing live dataset tests
-  skipped). Live dataset tests pass separately with `PHY_LIVE_TESTS=1`.
+- `python -m unittest discover -s tests` passes the complete merged suite (existing platform tests
+  plus new tests): 160 tests (158 run, 2 existing live dataset tests skipped). Live dataset tests
+  pass separately with `PHY_LIVE_TESTS=1`.
 - `python -m py_compile ...` passes for all new and modified modules; wheel build via
   `pip wheel . --no-deps --no-build-isolation` succeeds.
 - Mocked deterministic workflow tests use synthetic fixtures only and are explicitly separated
@@ -72,6 +74,82 @@
   absence of a retrieved paper is never treated as evidence of novelty.
 - No background scheduler or interactive browser-based graph visualisation was added; the CLI
   and JSON/Markdown exports are the interface.
+- Two project namespaces coexist in the same SQLite database: the existing
+  `ResearchProjectRepository` (`research_projects`/`research_tasks` tables) for the previous
+  question-driven project runner, and the new workflow store (`workflow_projects`/
+  `workflow_tasks` tables) used by `discover --investigate` and `workflow ...`. Both share the
+  database and knowledge graph, but are not yet unified into one project list.
+
+## Optional Aether integration milestone
+
+### Implemented
+
+- Added `phy_aether.py`, a standard-library client for Aether's authenticated local HTTP API.
+  The adapter validates a versioned request/response contract, checks Aether 0.2.x and its
+  model registry, and delegates only the registered `theory` operation.
+- Added explicit request metadata to phy_discover computational tasks, persistent Aether
+  execution records, request/result hashing, experiment references, diagnostics, and
+  provenance. A completed request is reused; a failed prior attempt is not silently retried.
+- Added `integrations aether status|capabilities|recent` and
+  `research project delegate-aether` CLI commands. Existing task execution remains unchanged
+  unless a request is explicitly attached.
+- Kept evidence computational, retained Aether's assumptions and limitations, and left
+  held-out validation and project completion decisions to phy_discover.
+
+### Capability boundary
+
+- Aether's theory API is suitable for the current project task model and is reused without
+  importing Aether internals or sharing databases.
+- Aether also implements GWOSC strain analysis, validation, convergence checks, and follow-up
+  operations. They are not routed here because their Aether-owned detector-strain inputs and
+  request model are not represented in phy_discover project tasks.
+- Aether itself was not changed; its current API provides version, model, queued-task, and
+  structured experiment-result endpoints. The API requires the Aether engine to be running
+  before delegation.
+
+### Verification
+
+- `python -m unittest discover -s tests -q`: 87 tests passed, 2 skipped.
+- Aether `python -m pytest -q`: 61 passed, 5 skipped; Aether's source tree was unchanged.
+- Real local end-to-end project-task execution: phy_discover delegated a Schwarzschild theory
+  request to Aether 0.2.0 over its authenticated API; Aether persisted experiment
+  `EXP-8a8cf7f221` with 6 checks and 1 parameter-study row. phy_discover validated and stored
+  the response, output SHA-256, Aether version, and project/task linkage. The task/project
+  correctly remained inconclusive because Aether's model checks are not held-out observational
+  validation. The execution used temporary local databases and required no external data access.
+
+## Question-driven research project milestone
+
+### Implemented
+
+- Added `phy_project.py`, a separate project and task persistence layer backed by SQLite.
+- Added deterministic question analysis, field inference, quantity and unit hints, ambiguities,
+  known/unknown information, and bounded subquestion decomposition.
+- Added persistent `ResearchProject` and `ResearchTask` models with task dependencies,
+  typed completion assertions, attempt/outcome records, retry-ready states, cycle detection,
+  atomic task claiming, resume, and project-level reports.
+- Added a bounded autonomous project loop that executes research, computational, simulation,
+  and experimental tasks through existing repository, arXiv metadata, dataset registry,
+  and `run_investigation` interfaces.
+- Added `research question` and `research project` CLI operations for create/run, list,
+  show, resume, Markdown/JSON reports, dataset discovery, and literature metadata.
+- Preserved evidence classes and scientific boundaries: simulation and catalogue/derived data
+  never satisfy independent experimental validation.
+
+### Verified
+
+- Focused project tests cover persistence/resume, dependency cycles, task outcomes,
+  bounded execution, report schemas, and the question CLI.
+- Existing and project test suites are expected to run in the project virtual environment.
+
+### Limitations
+
+- Question analysis is deterministic and heuristic, not an external AI or theorem extractor.
+- Literature tasks use local knowledge and arXiv metadata only; full paper review remains manual.
+- The experimental task creates a proposed plan and evaluates independence; it does not control
+  hardware or claim that a physical experiment was performed.
+- Simulations remain an explicit future fallback unless a validated parameterised model and
+  recorded assumptions are available.
 
 ## Autonomous scientific dataset discovery milestone
 

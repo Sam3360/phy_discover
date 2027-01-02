@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 import phy_datasets as datasets
-import phy_project as project
+import phy_workflow_project as project
 import phy_workflow as workflow
 
 
@@ -191,7 +191,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(model_run.returncode, 0, model_run.stderr)
         self.assertIn("analysis_complete", model_run.stdout)
         question_run = subprocess.run(
-            [sys.executable, "phy_discover.py", "research", "question",
+            [sys.executable, "phy_discover.py", "workflow", "question",
              "--question", "Does a mass on a spring obey simple harmonic motion with m=1 k=4 x0=1 v0=0?",
              "--field", "classical mechanics", "--db", self.db, "--out-dir", self.out],
             capture_output=True, text=True, timeout=90,
@@ -199,7 +199,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(question_run.returncode, 0, question_run.stderr)
         self.assertIn("Research project", question_run.stdout)
         projects_run = subprocess.run(
-            [sys.executable, "phy_discover.py", "research", "projects", "--db", self.db],
+            [sys.executable, "phy_discover.py", "workflow", "projects", "--db", self.db],
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(projects_run.returncode, 0, projects_run.stderr)

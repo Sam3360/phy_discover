@@ -18,9 +18,9 @@ from typing import Any
 
 import phy_datasets as datasets
 import phy_knowledge_graph as kg
-import phy_literature as literature
+import phy_literature_engine as literature
 import phy_models as models
-import phy_project as project
+import phy_workflow_project as project
 
 
 def _utc_now():

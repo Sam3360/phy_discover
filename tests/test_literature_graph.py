@@ -2,8 +2,8 @@ import tempfile
 import unittest
 
 import phy_knowledge_graph as kg
-import phy_literature as literature
-import phy_project as project
+import phy_literature_engine as literature
+import phy_workflow_project as project
 from phy_research import ResearchRepository
 
 

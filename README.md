@@ -22,8 +22,9 @@ electromagnetism, optics, waves, fluids, quantum, relativity, astrophysics, nucl
 materials physics) with an architecture open to more fields. Scientific correctness takes
 priority over impressive-sounding autonomy: missing data gives an inconclusive result, and no
 result is a confirmed new law without independent evidence and expert review.
-`phy_discover` is completely separate from the Aether project and does not reuse its code or
-architecture.
+`phy_discover` remains a separate project from Aether. Its optional, local-API integration
+delegates explicitly requested spacetime theory computations without importing Aether code,
+sharing databases, or making Aether a required dependency.
 
 ## Autopilot: just run it
 
@@ -166,6 +167,67 @@ phy-discover research continue RUN_ID --source nasa-exoplanets
 phy-discover research autonomous --field "classical mechanics" --data-dir data/ --out-dir research/
 ```
 
+### Physics knowledge and constraint checks
+
+The physics knowledge engine extends the existing SQLite knowledge repository with explicit
+dimensional and unit checks. It does not treat numerical fit quality as physical validity:
+
+```bash
+phy-discover knowledge kepler --check-equations --constraints
+phy-discover knowledge "Newton second law" --check-equations --json
+phy-discover literature search "Kepler third law exoplanet"
+phy-discover literature inspect 2401.00001 --provider arxiv --retrieve-arxiv-source
+phy-discover literature search "Kepler third law" --providers crossref openalex --cache-dir phy_literature_cache
+```
+
+Constraint reports separate passed checks from checks that could not be performed. They cover
+machine-readable relation dimensions, variable unit parsing, assumptions, applicability,
+boundary conditions, and limiting cases. `literature inspect --retrieve-arxiv-source` retrieves
+open arXiv source where available and extracts `.tex`, `.txt`, or `.md` text and equations. A PDF
+that cannot be parsed by the dependency-free extractor is reported as inaccessible or
+unextracted, never as a full-paper review. Abstract sentences become traceable abstract claims;
+they are not promoted to established results or experimental evidence.
+
+The end-to-end physics knowledge example is:
+
+```bash
+python examples/physics_knowledge_demo.py
+```
+
+It retrieves the Kepler third-law entry, performs explicit constraint checks, attempts real
+literature and NASA provider retrieval, and reports unavailable stages without fabricating
+observations or a scientific discovery.
+
+### Scientific inference and autonomous experimentation
+
+The project workflow now records generic parameter fitting, covariance and confidence
+information, identifiability, leave-one-out stability, AIC/BIC model comparison,
+deterministic cross-validation, normal-approximation posterior summaries, robustness and
+discriminating-observation rankings. These are reusable data-driven screens; they do not
+turn a numerical fit into proof of a physical law.
+
+```bash
+phy-discover research project create --question "How does crystal defect density affect thermal conductivity?"
+phy-discover research project question --question "How does voltage depend on current and resistance?" \
+  --dataset ohm.csv --units ohm_units.json --provenance provenance.json --no-discover
+phy-discover research project inference PROJECT_ID --db phy_research.sqlite3 --json
+```
+
+Inference records are persisted in SQLite, attached to project tasks and included in
+Markdown/JSON reports. Unknown independence, correlated uncertainty, unavailable covariance
+and simulated or computational evidence remain explicitly unknown or non-independent.
+
+The integrated demonstration exercises unfamiliar questions and a live provider probe:
+
+```bash
+python examples/autonomous_inference_demo.py
+```
+
+The two synthetic demonstrations cover voltage/current/resistance fitting and
+defect-density/thermal-conductivity model comparison. The USGS provider stage attempts real
+catalog access and reports network or candidate-availability limitations without substituting
+synthetic data for observations.
+
 ### Autonomous research runs
 
 `research autonomous` creates or resumes a persistent SQLite-backed queue of investigations
@@ -214,6 +276,233 @@ are not available (`--no-discover` disables this; `--dataset-cache-dir` sets the
 Downloaded datasets are cached with a hash-verified content file, and the summary lists candidate
 decisions, rejection reasons, and provider errors. Follow-ups exclude the parent provider dataset
 key, URL, and content digest, so the same dataset is not reused as new evidence.
+
+### Question-driven research projects
+
+The project workflow adds a persistent task graph to the existing investigation system:
+
+```bash
+phy-discover research question \
+  --question "Investigate the relationship between river discharge and gage height" \
+  --field "fluid mechanics" --discover --out-dir research/
+
+phy-discover research question --resume PROJECT_ID \
+  --max-cycles 5 --runtime-seconds 300 --out-dir research/
+
+phy-discover research project list --db phy_research.sqlite3
+phy-discover research project show PROJECT_ID --format json --out project.json
+phy-discover research project resume PROJECT_ID --max-cycles 5
+```
+
+Projects are stored in SQLite and contain a structured question analysis, five typed task
+families (`research`, `computational`, `validation`, `simulation`, and `experimental`), dependency edges,
+completion assertions, attempts, outcomes, sources, evidence, and conclusion status. The
+autonomous loop is bounded by cycles and runtime, recovers interrupted tasks, blocks dependent
+tasks when evidence fails, and writes versioned Markdown and JSON reports.
+
+After a computational task persists serialized hypotheses, the project loop schedules a bounded
+falsification task. When dataset discovery is enabled, it searches for a structurally valid
+candidate distinct from the development source, checks for exact row overlap when comparable
+fingerprints exist, and evaluates saved equations without refitting. Provider provenance,
+contradictory outcomes, unavailable variables, and dataset-search failures are recorded in the
+project report. Non-overlap alone does not establish independence; evidence without explicit,
+traceable independent-source provenance remains unknown and cannot count as confirmation. When
+no suitable dataset is available, the task remains inconclusive and identifies the missing
+evidence rather than treating the project as validated. Transient provider failures can be
+retried when the project is resumed.
+
+### Literature metadata discovery
+
+The knowledge command can retrieve metadata or abstracts from arXiv, Crossref, and OpenAlex:
+
+```bash
+phy-discover knowledge "river discharge gage height" \
+  --providers arxiv crossref openalex
+```
+
+These providers return citation metadata and, where supplied, abstracts. The reports clearly
+mark all returned records as unreviewed and metadata-only: retrieving metadata is not a full
+paper review or extraction of scientific claims. Provider failures are reported separately and
+do not fabricate missing sources.
+
+### Reproducible mock end-to-end example
+
+The repository includes a deterministic USGS-shaped demonstration that exercises question
+analysis, task persistence, literature metadata boundaries, competing-hypothesis analysis,
+evidence synthesis, and Markdown/JSON reporting without network access:
+
+```bash
+python examples/river_project_demo.py
+```
+
+The fixture is mock data, not a USGS observation or independent experimental confirmation.
+
+The research task searches local sourced knowledge and optional arXiv metadata. arXiv metadata
+is recorded as unreviewed metadata only, not a reviewed scientific conclusion. The
+computational task reuses the existing dataset registry and discovery engine. The simulation
+task labels generated evidence explicitly and never converts it to experimental evidence. The
+experimental task produces a proposed measurement plan and records independence gaps; it does
+not claim to have performed an experiment.
+
+Project reports distinguish candidate equations, catalogue/observed data, simulations,
+proposed experiments, independent evidence, limitations, and the next useful investigation.
+An inconclusive project or blocked task is a valid result.
+
+#### Independent validation and evidence synthesis
+
+Project evidence is retained in an append-only SQLite ledger and linked to the unchanged
+hypothesis equation. Initial candidate-search data are recorded as development evidence, not as
+independent support. An unsuccessful local knowledge or metadata search is recorded as an explicit
+source-coverage gap; it is not evidence that relevant literature does not exist and does not block
+analysis of a user-supplied dataset. To test saved equations on a new local dataset, first create a
+provenance JSON file with a truthful source citation and evidence class:
+
+```json
+{
+  "citation": "<dataset title and source organization>",
+  "url": "<original HTTPS dataset URL>",
+  "data_kind": "observed",
+  "independent_validation": true,
+  "independence_reason": "<documented basis for separate observations>",
+  "dataset_id": "<source dataset identifier>"
+}
+```
+
+Omit `independent_validation` when its basis is unknown; `false` explicitly marks dependent
+evidence. The validator also compares dataset hashes, source identity, optional `observation_ids`,
+and canonical row fingerprints. Matching identities or observations are not independent.
+Unknown lineage or incomplete overlap evidence stays unknown and cannot support a conclusion.
+The caller's independence assertion is provenance metadata, not an automated certification.
+
+Run fixed-coefficient validation without fitting or selecting new models on the validation data:
+
+```bash
+phy-discover research project validate PROJECT_ID \
+  --dataset independent.csv --units units.json --provenance provenance.json \
+  --db phy_research.sqlite3 --out-dir research/
+```
+
+If the development run found only a curated catalog equation and no new candidate, that saved
+fixed equation is still eligible for held-out evaluation. Its origin remains identified as a
+known model; a passing check is not promoted to a new discovery.
+
+Use `--uncertainties uncertainties.json` to record response-variable 1-sigma arrays aligned with
+the CSV rows. The uncertainty calculation is a diagnostic only; it does not change fit acceptance
+or establish statistical significance. The validation run and each hypothesis result are
+recoverable from the project database and appear in both report formats.
+
+Synthesis reports `supported`, `partially_supported`, `contradicted`, `inconclusive`,
+`insufficient_independent_evidence`, or `not_testable`. A supported status requires two or more
+distinct independent observed/experimental datasets; a single supporting dataset is partial
+support. Contradictions are retained and can make the overall conclusion inconclusive. The
+threshold is a prediction-error screen, not a significance test or calibrated confidence score.
+Independence here means documented source/observation non-overlap; it does not prove statistical
+independence. Computational, catalogue, simulated, and Aether results do not qualify as
+independent observational/experimental support. Even a supported synthesis is not a discovery
+claim or a new physical law.
+
+The pinned CMS example below exercises question → known fixed prediction → untouched file
+partition → persistent validation → synthesis using locally downloaded public CMS 2010 dimuon
+records distributed with the University of Padua MAPD2021 course materials:
+
+```bash
+python examples/cern_dimuon_project_validation.py \
+  data_0.json data_1.json --db cms-project.sqlite3 --out-dir cms-project-report/
+```
+
+Both files must be `data_*.json` records from the same pinned source revision (not `mc_*.json`).
+The example deliberately concludes **insufficient independent evidence**: the tested invariant
+mass squared is algebraically derived from the same four-momentum values, and the two files are
+partitions of one dataset. It demonstrates the system refusing to overstate an exact consistency
+check as independent experimental support.
+
+### Optional Aether computational integration
+
+The optional adapter reuses Aether's existing authenticated local API for its registered
+static, spherically symmetric spacetime theory models. It delegates the `theory` operation
+(Aether's model checks and parameter studies) only when a computational task is explicitly
+configured. Aether also implements GWOSC strain analysis and candidate validation, but those
+operations need detector-strain files already registered in Aether; phy_discover does not
+copy datasets or route those operations.
+
+The adapter contract is `phy-discover-aether/v1` (the request/response field
+`protocol_version` is `"1"`). For example, the adapter normalizes a task to:
+
+```json
+{
+  "protocol_version": "1",
+  "request_id": "stable-sha256",
+  "source": "phy_discover",
+  "operation": "theory",
+  "question": "Study Schwarzschild spacetime parameter predictions",
+  "inputs": {"model": "schwarzschild", "values": [0.0]},
+  "parameters": {"rerun": false},
+  "constraints": {},
+  "provenance": {"project_id": "project-id", "task_id": "task-id"}
+}
+```
+
+phy_discover maps that envelope to Aether's existing local API (`GET /api/status`,
+`GET /api/models`, `POST /api/tasks` with `kind: theory`, then `GET /api/experiments`).
+The normalized response includes protocol and provider versions, the same request ID,
+persisted experiment reference, structured results, diagnostics, assumptions/limitations,
+and provenance. The request ID and source project/task IDs are persisted by phy_discover;
+the existing Aether API does not accept or persist this v1 envelope. This adapter currently
+supports Aether `0.2.x`; a provider API/schema change requires an explicit compatibility update.
+
+phy_discover has no Aether package dependency. Install and initialize Aether separately, then
+start its API and engine using a dedicated Aether home. For a manually managed home, keep
+autonomous archive scanning and literature lookup disabled unless desired:
+
+```bash
+python -m pip install aether-research
+aether --home aether-home init
+# In aether-home/config.toml set autonomous = false and literature = false if appropriate.
+aether --home aether-home serve
+# In a second terminal:
+aether --home aether-home start
+```
+
+Point phy_discover at that API and token file:
+
+```bash
+export PHY_DISCOVER_AETHER_HOME="$PWD/aether-home"
+phy-discover integrations aether status
+phy-discover integrations aether capabilities
+phy-discover integrations aether recent --db phy_research.sqlite3
+```
+
+The API defaults to `http://127.0.0.1:8765`; override it with
+`PHY_DISCOVER_AETHER_URL` (remote endpoints must use HTTPS). The token defaults to
+`<PHY_DISCOVER_AETHER_HOME>/data/api.token`; `PHY_DISCOVER_AETHER_TOKEN_FILE` overrides it.
+Set `PHY_DISCOVER_AETHER_ENABLED=false` to disable the adapter. Missing tokens, an offline
+API/engine, an unsupported Aether version, malformed results, and timeouts are reported
+explicitly. An Aether-dependent task fails with a recorded reason; other project tasks keep
+using phy_discover's existing engines.
+
+Attach a request only to a queued computational task, using a model shown by
+`integrations aether capabilities`, then resume the project:
+
+```bash
+phy-discover research project create \
+  --question "Study Schwarzschild spacetime parameter predictions" \
+  --field relativity --db phy_research.sqlite3
+phy-discover research project show PROJECT_ID --format json --db phy_research.sqlite3
+phy-discover research project delegate-aether PROJECT_ID TASK_ID \
+  --model schwarzschild --values 0
+phy-discover research project resume PROJECT_ID --db phy_research.sqlite3
+```
+
+Each request is recorded in phy_discover with its project/task IDs, stable request ID,
+operation, Aether version, execution status, Aether experiment reference, diagnostics,
+completion time, and SHA-256 of structured outputs. Aether retains its own full experiment
+and data. Aether model checks remain computational evidence; they do not count as held-out
+observational validation or independent experimental confirmation. phy_discover evaluates
+the task's own assertions and may leave the task inconclusive until the required validation
+exists. Repeated completed requests reuse the saved result rather than creating duplicate
+experiments. To explicitly repeat a provider experiment after a previous result, reattach the
+request with `--rerun`; this creates a distinct request ID and passes Aether's own explicit
+rerun option. Ordinary retries never request a provider rerun.
 
 ### Dataset discovery
 
@@ -482,14 +771,14 @@ python phy_discover.py discover domain --field thermodynamics --query "thermal c
 python phy_discover.py discover domain --field thermodynamics --investigate --out-dir out
 
 # Investigate a supplied question through research -> computational -> simulation -> experimental
-python phy_discover.py research question \
+python phy_discover.py workflow question \
   --question "Does a mass on a spring obey simple harmonic motion with m=1 k=4 x0=1 v0=0?" \
   --field "classical mechanics" --out-dir out
 
 # Supply qualifying independent observed/published evidence later and resume the project
-python phy_discover.py research resume PROJECT_ID --new-evidence evidence.json --out-dir out
-python phy_discover.py research projects
-python phy_discover.py research project PROJECT_ID --format md
+python phy_discover.py workflow resume PROJECT_ID --new-evidence evidence.json --out-dir out
+python phy_discover.py workflow projects
+python phy_discover.py workflow project PROJECT_ID --format md
 ```
 
 A generated exploration report includes retrieved literature records, automatically extracted

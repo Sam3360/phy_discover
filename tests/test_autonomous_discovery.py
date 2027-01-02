@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 
 import phy_discovery as discovery
-import phy_literature as literature
-import phy_project as project
+import phy_literature_engine as literature
+import phy_workflow_project as project
 from phy_research import ResearchRepository
 
 

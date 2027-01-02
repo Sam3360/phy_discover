@@ -13,7 +13,7 @@ from pathlib import Path
 from phy_research import (
     ResearchRepository, _json_safe, render_markdown, default_dataset_registry,
 )
-import phy_project as project_module
+import phy_workflow_project as project_module
 
 
 def _load_json_mapping(text, label="JSON mapping"):
@@ -165,7 +165,7 @@ def run_graph_command(args):
 
 def run_discover_command(args):
     from phy_discovery import DiscoveryEngine, render_exploration_markdown
-    from phy_project import render_project_markdown
+    from phy_workflow_project import render_project_markdown
     from phy_workflow import start_investigation_from_report
 
     repo = ResearchRepository(args.db)

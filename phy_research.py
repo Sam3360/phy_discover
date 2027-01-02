@@ -1,7 +1,8 @@
 """Local-first physics knowledge and reproducible research workflows.
 
-Scientific reference retrieval is deliberately metadata-only: a search result is
-not treated as evidence for a physical claim until a person reviews its source.
+Scientific reference retrieval retains explicit metadata, abstract, and full-text
+status: a search result is not treated as evidence for a physical claim until a
+person reviews its source.
 """
 from __future__ import annotations
 
@@ -30,6 +31,13 @@ import numpy as np
 
 import phy_discover as engine
 import phy_datasets as datasets
+from phy_literature import (
+    analyze_literature,
+    inspect_paper,
+    retrieve_arxiv_source,
+    search_literature,
+)
+from phy_knowledge import check_equation, identify_knowledge_gaps
 
 
 class RuntimeBudgetExhausted(RuntimeError):
@@ -74,8 +82,8 @@ _DEFAULT_LAWS = (
         "conditions": "For a negligible secondary mass, M + m is approximated by M.",
         "source_title": "OpenStax University Physics Volume 1, Kepler's Laws of Planetary Motion",
         "source_url": "https://openstax.org/books/university-physics-volume-1/pages/13-4-keplers-laws-of-planetary-motion",
-        "relation": {"lhs": {"P": 1}, "rhs": [{"coefficient": 2 * math.pi / math.sqrt(6.67430e-11),
-                                                     "powers": {"a": 1.5, "M": -0.5}}]},
+        "relation": {"lhs": {"P": 2}, "rhs": [{"coefficient": 4 * math.pi ** 2,
+                                                     "powers": {"a": 3, "G": -1, "M": -1}}]},
     },
     {
         "id": "ideal-gas-law",
@@ -162,8 +170,8 @@ _DEFAULT_LAWS = (
         "source_title": "OpenStax University Physics Volume 2, Electric Charge and Coulomb's Law",
         "source_url": "https://openstax.org/details/books/university-physics-volume-2",
         "relation": {"lhs": {"F": 1},
-                     "rhs": [{"coefficient": 8.9875517923e9,
-                              "powers": {"q1": 1, "q2": 1, "r": -2}}]},
+                     "rhs": [{"coefficient": 1,
+                              "powers": {"k_e": 1, "q1": 1, "q2": 1, "r": -2}}]},
     },
     {
         "id": "snells-law",
@@ -214,7 +222,7 @@ _DEFAULT_LAWS = (
         "source_title": "OpenStax University Physics Volume 3",
         "source_url": "https://openstax.org/details/books/university-physics-volume-3",
         "relation": {"lhs": {"E0": 1},
-                     "rhs": [{"coefficient": 8.9875517873681764e16, "powers": {"m": 1}}]},
+                     "rhs": [{"coefficient": 1, "powers": {"m": 1, "c": 2}}]},
     },
     {
         "id": "four-momentum-invariant-mass",
@@ -2007,11 +2015,13 @@ def run_investigation(question, field="general", dataset=None, units=None, sourc
         raise ValueError("dataset_provenance.independence_reason must be a string")
     data_kind = dataset_provenance.get("data_kind")
     if data_kind is not None and data_kind not in (
-        "observed", "published", "catalogue", "simulated", "user_provided_unclassified"
+        "observed", "observational", "experimental", "published",
+        "published_observational", "published_experimental", "catalogue",
+        "simulated", "user_provided_unclassified",
     ):
         raise ValueError(
-            "dataset_provenance.data_kind must be observed, published, catalogue, simulated, "
-            "or user_provided_unclassified"
+            "dataset_provenance.data_kind must be an observed, experimental, published, "
+            "catalogue, simulated, or user_provided_unclassified classification"
         )
     if measurement_uncertainties is not None and source is not None:
         raise ValueError("measurement_uncertainties are supported for local datasets, not external sources")
@@ -4450,8 +4460,39 @@ def main(argv=None):
     knowledge.add_argument("--field", default="all")
     knowledge.add_argument("--db", default="phy_research.sqlite3")
     knowledge.add_argument("--arxiv", action="store_true", help="also retrieve arXiv metadata (network required)")
+    knowledge.add_argument(
+        "--providers",
+        nargs="+",
+        choices=["arxiv", "crossref", "openalex"],
+        help="literature metadata providers to search (network required)",
+    )
     knowledge.add_argument("--concepts", action="store_true",
                            help="include sourced concepts and their attributed relations")
+    knowledge.add_argument("--check-equations", action="store_true",
+                           help="run dimensional and unit checks on matched knowledge entries")
+    knowledge.add_argument("--constraints", action="store_true",
+                           help="show assumptions and applicability constraints for matched entries")
+    knowledge.add_argument("--json", action="store_true",
+                           help="emit machine-readable matched entries and checks")
+
+    literature_parser = sub.add_parser(
+        "literature", help="search and inspect scientific literature retrieval status",
+    )
+    literature_actions = literature_parser.add_subparsers(dest="literature_action", required=True)
+    literature_search = literature_actions.add_parser("search", help="search metadata and abstracts")
+    literature_search.add_argument("query")
+    literature_search.add_argument("--providers", nargs="+",
+                                   choices=["arxiv", "crossref", "openalex"],
+                                   default=["arxiv", "crossref", "openalex"])
+    literature_search.add_argument("--limit", type=int, default=5)
+    literature_search.add_argument("--json", action="store_true")
+    literature_search.add_argument("--cache-dir", default=None)
+    literature_inspect = literature_actions.add_parser("inspect", help="inspect one retrieved paper")
+    literature_inspect.add_argument("identifier")
+    literature_inspect.add_argument("--provider", choices=["arxiv", "crossref", "openalex"],
+                                    default="arxiv")
+    literature_inspect.add_argument("--retrieve-arxiv-source", action="store_true")
+    literature_inspect.add_argument("--json", action="store_true")
     knowledge_import = knowledge.add_mutually_exclusive_group()
     knowledge_import.add_argument("--import-json", help="import a phy-discover-knowledge/v1 JSON file")
     knowledge_import.add_argument("--import-url", help="fetch a phy-discover-knowledge/v1 JSON document over HTTPS")
@@ -4543,52 +4584,6 @@ def main(argv=None):
     continuation.add_argument("--provenance", help="JSON file describing provenance for new evidence")
     continuation.add_argument("--uncertainties",
                               help="JSON mapping response variables to aligned 1-sigma uncertainty arrays")
-    question = actions.add_parser(
-        "question", help="run the complete question-driven research workflow with a persistent project"
-    )
-    question.add_argument("--question", required=True)
-    question.add_argument("--field", default="general")
-    question.add_argument("--db", default="phy_research.sqlite3")
-    question.add_argument("--out-dir", default=".")
-    question.add_argument("--live-literature", action="store_true",
-                          help="retrieve arXiv metadata and accessible HTML full text")
-    question.add_argument("--discover-datasets", action="store_true",
-                          help="search registered public dataset providers")
-    question.add_argument("--dataset-cache-dir")
-    question.add_argument("--max-papers", type=int, default=2)
-    question.add_argument("--dataset-limit", type=int, default=3)
-    question.add_argument("--max-tasks", type=int, default=10)
-    question.add_argument("--runtime-seconds", type=float, default=120)
-    question.add_argument("--seed", type=int, default=42)
-    question.add_argument("--accept-error", type=float, default=0.02)
-    question.add_argument("--no-memory", action="store_true")
-    question.add_argument("--model-parameters", help="JSON object of explicit model parameters")
-    question.add_argument("--model-options", help="JSON object of solver/analysis options")
-    question.add_argument("--simulation-sweep", help="JSON object mapping parameters to bounded value lists")
-    question.add_argument("--max-sweep-evaluations", type=int, default=8)
-    question.add_argument("--json", action="store_true")
-    resume_project = actions.add_parser(
-        "resume", help="resume a saved project; optionally supply independent evidence"
-    )
-    resume_project.add_argument("project_id")
-    resume_project.add_argument("--db", default="phy_research.sqlite3")
-    resume_project.add_argument("--out-dir", default=".")
-    resume_project.add_argument("--new-evidence", nargs="*",
-                                help="JSON file(s) with observed/published evidence records")
-    resume_project.add_argument("--max-tasks", type=int, default=10)
-    resume_project.add_argument("--runtime-seconds", type=float, default=120)
-    resume_project.add_argument("--seed", type=int, default=42)
-    resume_project.add_argument("--accept-error", type=float, default=0.02)
-    resume_project.add_argument("--json", action="store_true")
-    projects = actions.add_parser("projects", help="list saved research projects")
-    projects.add_argument("--db", default="phy_research.sqlite3")
-    projects.add_argument("--limit", type=int, default=20)
-    projects.add_argument("--json", action="store_true")
-    project_show = actions.add_parser("project", help="show a saved project report")
-    project_show.add_argument("project_id")
-    project_show.add_argument("--db", default="phy_research.sqlite3")
-    project_show.add_argument("--format", choices=["md", "json"], default="md")
-    project_show.add_argument("--out")
     autonomous = actions.add_parser(
         "autonomous",
         help="run or resume a bounded, persistent queue of sourced investigations",
@@ -4649,6 +4644,163 @@ def main(argv=None):
     autonomous.add_argument("--out-dir", default=".", help="directory for run and investigation reports")
     autonomous.add_argument("--seed", type=int, default=42)
     autonomous.add_argument("--verbose", action="store_true", help="print stage progress")
+    question_project = actions.add_parser(
+        "question",
+        help="create and run a persistent, question-driven research project",
+    )
+    question_project.add_argument("--question")
+    question_project.add_argument("--field", default="general")
+    question_project.add_argument("--concept", action="append", default=None)
+    question_project.add_argument("--provider", action="append", default=None)
+    question_project.add_argument("--max-cycles", type=int, default=5)
+    question_project.add_argument("--runtime-seconds", "--runtime", dest="runtime_seconds",
+                                 type=float, default=180)
+    question_project.add_argument("--out-dir", default=".")
+    question_project.add_argument("--db", default="phy_research.sqlite3")
+    question_project.add_argument("--dataset-cache-dir")
+    question_project.add_argument("--dataset", nargs="+",
+                                  help="optional local CSV dataset(s), one experiment per file")
+    question_project.add_argument("--units", help="JSON file mapping variable names to units")
+    question_project.add_argument("--provenance", help="JSON file describing dataset source and classification")
+    question_project.add_argument("--outputs", nargs="+", help="measured response variable(s)")
+    question_project.add_argument("--seed", type=int, default=42)
+    question_project_discovery = question_project.add_mutually_exclusive_group()
+    question_project_discovery.add_argument(
+        "--discover", dest="discover", action="store_true", default=True,
+    )
+    question_project_discovery.add_argument(
+        "--no-discover", dest="discover", action="store_false",
+    )
+    question_project.set_defaults(discover=True)
+    question_project_literature = question_project.add_mutually_exclusive_group()
+    question_project_literature.add_argument(
+        "--literature", dest="literature", action="store_true", default=True,
+    )
+    question_project_literature.add_argument(
+        "--no-literature", dest="literature", action="store_false",
+    )
+    question_project.set_defaults(literature=True)
+    question_project.add_argument("--resume", metavar="PROJECT_ID")
+    question_project.add_argument("--json", action="store_true")
+
+    project = actions.add_parser(
+        "project",
+        help="create, list, inspect, resume, or report persistent research projects",
+    )
+    project_actions = project.add_subparsers(dest="project_action", required=True)
+    project_create = project_actions.add_parser("create", help="create a project without running its tasks")
+    project_create.add_argument("--question", required=True)
+    project_create.add_argument("--field", default="general")
+    project_create.add_argument("--db", default="phy_research.sqlite3")
+    project_question = project_actions.add_parser("question", help="create and run a project")
+    project_question.add_argument("--question", required=True)
+    project_question.add_argument("--field", default="general")
+    project_question.add_argument("--provider", action="append", default=None)
+    project_question.add_argument("--max-cycles", type=int, default=5)
+    project_question.add_argument("--runtime-seconds", "--runtime", dest="runtime_seconds",
+                                 type=float, default=180)
+    project_question.add_argument("--out-dir", default=".")
+    project_question.add_argument("--db", default="phy_research.sqlite3")
+    project_question.add_argument("--dataset-cache-dir")
+    project_question.add_argument("--dataset", nargs="+",
+                                  help="optional local CSV dataset(s), one experiment per file")
+    project_question.add_argument("--units", help="JSON file mapping variable names to units")
+    project_question.add_argument("--provenance", help="JSON file describing dataset source and classification")
+    project_question.add_argument("--outputs", nargs="+", help="measured response variable(s)")
+    project_question.add_argument("--seed", type=int, default=42)
+    project_question_discovery = project_question.add_mutually_exclusive_group()
+    project_question_discovery.add_argument("--discover", dest="discover", action="store_true",
+                                            default=True)
+    project_question_discovery.add_argument("--no-discover", dest="discover", action="store_false")
+    project_question.set_defaults(discover=True)
+    project_question_literature = project_question.add_mutually_exclusive_group()
+    project_question_literature.add_argument(
+        "--literature", dest="literature", action="store_true", default=True,
+    )
+    project_question_literature.add_argument(
+        "--no-literature", dest="literature", action="store_false",
+    )
+    project_question.set_defaults(literature=True)
+    project_question.add_argument("--json", action="store_true")
+    project_actions.add_parser("list", help="list saved projects").add_argument(
+        "--db", default="phy_research.sqlite3",
+    )
+    project_show = project_actions.add_parser("show", help="show a project and task graph")
+    project_show.add_argument("project_id")
+    project_show.add_argument("--db", default="phy_research.sqlite3")
+    project_show.add_argument("--format", choices=["md", "json"], default="md")
+    project_show.add_argument("--out")
+    project_inference = project_actions.add_parser(
+        "inference", help="inspect persisted parameter, uncertainty, model and experiment inference"
+    )
+    project_inference.add_argument("project_id")
+    project_inference.add_argument("--db", default="phy_research.sqlite3")
+    project_inference.add_argument("--limit", type=int, default=20)
+    project_inference.add_argument("--json", action="store_true")
+    project_resume = project_actions.add_parser("resume", help="resume a saved project")
+    project_resume.add_argument("project_id")
+    project_resume.add_argument("--provider", action="append", default=None)
+    project_resume.add_argument("--max-cycles", type=int, default=5)
+    project_resume.add_argument("--runtime-seconds", "--runtime", dest="runtime_seconds",
+                                type=float, default=180)
+    project_resume.add_argument("--out-dir", default=".")
+    project_resume.add_argument("--db", default="phy_research.sqlite3")
+    project_resume.add_argument("--dataset-cache-dir")
+    project_resume.add_argument("--dataset", nargs="+",
+                                help="optional local CSV dataset(s), one experiment per file")
+    project_resume.add_argument("--units", help="JSON file mapping variable names to units")
+    project_resume.add_argument("--provenance", help="JSON file describing dataset source and classification")
+    project_resume.add_argument("--outputs", nargs="+", help="measured response variable(s)")
+    project_resume.add_argument("--seed", type=int, default=42)
+    project_resume_discovery = project_resume.add_mutually_exclusive_group()
+    project_resume_discovery.add_argument("--discover", dest="discover", action="store_true",
+                                          default=True)
+    project_resume_discovery.add_argument("--no-discover", dest="discover", action="store_false")
+    project_resume.set_defaults(discover=True)
+    project_resume_literature = project_resume.add_mutually_exclusive_group()
+    project_resume_literature.add_argument(
+        "--literature", dest="literature", action="store_true", default=True,
+    )
+    project_resume_literature.add_argument(
+        "--no-literature", dest="literature", action="store_false",
+    )
+    project_resume.set_defaults(literature=True)
+    project_resume.add_argument("--json", action="store_true")
+    project_validate = project_actions.add_parser(
+        "validate",
+        help="evaluate saved hypotheses unchanged against a new, explicitly sourced dataset",
+    )
+    project_validate.add_argument("project_id")
+    project_validate.add_argument("--dataset", nargs="+", required=True,
+                                  help="new local CSV file(s), one experiment per file")
+    project_validate.add_argument("--units", help="JSON file mapping variable names to units")
+    project_validate.add_argument(
+        "--provenance", required=True,
+        help="JSON file with source citation and evidence class; independence may be left unknown",
+    )
+    project_validate.add_argument(
+        "--uncertainties",
+        help="JSON mapping measured response variables to aligned 1-sigma arrays",
+    )
+    project_validate.add_argument("--seed", type=int, default=42)
+    project_validate.add_argument("--accept-error", type=float, default=0.02)
+    project_validate.add_argument("--out-dir", default=".")
+    project_validate.add_argument("--db", default="phy_research.sqlite3")
+    project_validate.add_argument("--json", action="store_true")
+    project_delegate = project_actions.add_parser(
+        "delegate-aether",
+        help="attach an explicit Aether theory request to a queued computational task",
+    )
+    project_delegate.add_argument("project_id")
+    project_delegate.add_argument("task_id")
+    project_delegate.add_argument("--model", required=True, help="model name reported by Aether capabilities")
+    project_delegate.add_argument("--values", nargs="+", required=True, type=float,
+                                  help="Aether theory parameter values")
+    project_delegate.add_argument(
+        "--rerun", action="store_true",
+        help="explicitly request a fresh Aether experiment for this exact input",
+    )
+    project_delegate.add_argument("--db", default="phy_research.sqlite3")
     graph = sub.add_parser("graph", help="search and inspect the persistent scientific knowledge graph")
     graph_actions = graph.add_subparsers(dest="graph_action", required=True)
     graph_search = graph_actions.add_parser("search")
@@ -4689,10 +4841,10 @@ def main(argv=None):
                                  help="heuristic provider search for generated questions")
     discover_domain.add_argument("--dataset-cache-dir")
     discover_domain.add_argument("--investigate", action="store_true",
-                                 help="start a full workflow for the top-ranked (or --question-id) question")
+                                 help="start a workflow for the top-ranked (or --question-id) question")
     discover_domain.add_argument("--question-id")
     discover_domain.add_argument("--discover-datasets", action="store_true",
-                                 help="allow dataset-provider search during the started investigation")
+                                 help="allow dataset-provider search during the started workflow")
     discover_domain.add_argument("--runtime-seconds", type=float, default=120)
     discover_domain.add_argument("--model-parameters",
                                  help="JSON object of explicit model parameters for --investigate")
@@ -4722,22 +4874,390 @@ def main(argv=None):
     models_from.add_argument("--options", help="JSON object of solver/analysis options")
     models_from.add_argument("--json", action="store_true")
 
+    workflow_parser = sub.add_parser(
+        "workflow", help="run or resume the discovery workflow (research, model, simulation, evidence evaluation)"
+    )
+    workflow_actions = workflow_parser.add_subparsers(dest="action", required=True)
+    wf_question = workflow_actions.add_parser("question", help="run the complete question-driven workflow")
+    wf_question.add_argument("--question", required=True)
+    wf_question.add_argument("--field", default="general")
+    wf_question.add_argument("--db", default="phy_research.sqlite3")
+    wf_question.add_argument("--out-dir", default=".")
+    wf_question.add_argument("--live-literature", action="store_true",
+                             help="retrieve arXiv metadata and accessible HTML full text")
+    wf_question.add_argument("--discover-datasets", action="store_true",
+                             help="search registered public dataset providers")
+    wf_question.add_argument("--dataset-cache-dir")
+    wf_question.add_argument("--max-papers", type=int, default=2)
+    wf_question.add_argument("--dataset-limit", type=int, default=3)
+    wf_question.add_argument("--max-tasks", type=int, default=10)
+    wf_question.add_argument("--runtime-seconds", type=float, default=120)
+    wf_question.add_argument("--seed", type=int, default=42)
+    wf_question.add_argument("--accept-error", type=float, default=0.02)
+    wf_question.add_argument("--no-memory", action="store_true")
+    wf_question.add_argument("--model-parameters", help="JSON object of explicit model parameters")
+    wf_question.add_argument("--model-options", help="JSON object of solver/analysis options")
+    wf_question.add_argument("--simulation-sweep", help="JSON object mapping parameters to bounded value lists")
+    wf_question.add_argument("--max-sweep-evaluations", type=int, default=8)
+    wf_question.add_argument("--json", action="store_true")
+    wf_resume = workflow_actions.add_parser("resume", help="resume a saved workflow project with optional new evidence")
+    wf_resume.add_argument("project_id")
+    wf_resume.add_argument("--db", default="phy_research.sqlite3")
+    wf_resume.add_argument("--out-dir", default=".")
+    wf_resume.add_argument("--new-evidence", nargs="*",
+                           help="JSON file(s) with observed/published evidence records")
+    wf_resume.add_argument("--max-tasks", type=int, default=10)
+    wf_resume.add_argument("--runtime-seconds", type=float, default=120)
+    wf_resume.add_argument("--seed", type=int, default=42)
+    wf_resume.add_argument("--accept-error", type=float, default=0.02)
+    wf_resume.add_argument("--json", action="store_true")
+    wf_projects = workflow_actions.add_parser("projects", help="list saved workflow projects")
+    wf_projects.add_argument("--db", default="phy_research.sqlite3")
+    wf_projects.add_argument("--limit", type=int, default=20)
+    wf_projects.add_argument("--json", action="store_true")
+    wf_project = workflow_actions.add_parser("project", help="show a saved workflow project report")
+    wf_project.add_argument("project_id")
+    wf_project.add_argument("--db", default="phy_research.sqlite3")
+    wf_project.add_argument("--format", choices=["md", "json"], default="md")
+    wf_project.add_argument("--out")
+
     args = parser.parse_args(argv)
+
+    def project_input_options():
+        dataset_paths = getattr(args, "dataset", None)
+        units_path = getattr(args, "units", None)
+        provenance_path = getattr(args, "provenance", None)
+        if not dataset_paths:
+            if units_path or provenance_path:
+                parser.error("--units and --provenance require --dataset")
+            return {}
+        try:
+            units = (
+                json.loads(Path(units_path).read_text(encoding="utf-8"))
+                if units_path else None
+            )
+            provenance = (
+                json.loads(Path(provenance_path).read_text(encoding="utf-8"))
+                if provenance_path else None
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read dataset metadata: {exc}")
+        if units is not None and not isinstance(units, dict):
+            parser.error("units JSON must be an object")
+        if provenance is not None and not isinstance(provenance, dict):
+            parser.error("provenance JSON must be an object")
+        return {
+            "dataset": dataset_paths,
+            "units": units,
+            "dataset_provenance": provenance,
+            "outputs": getattr(args, "outputs", None),
+        }
+
     if args.command == "datasets":
         return run_dataset_command(args)
-    if args.command == "graph":
-        from phy_cli_extra import run_graph_command
-        return run_graph_command(args)
-    if args.command == "discover":
-        from phy_cli_extra import run_discover_command
-        return run_discover_command(args)
-    if args.command == "models":
-        from phy_cli_extra import run_models_command
+    if args.command in ("graph", "discover", "models"):
+        from phy_cli_extra import run_graph_command, run_discover_command, run_models_command
+        if args.command == "graph":
+            return run_graph_command(args)
+        if args.command == "discover":
+            return run_discover_command(args)
         return run_models_command(args)
-    repo = ResearchRepository(args.db)
-    if args.command == "research" and args.action in ("question", "resume", "projects", "project"):
+    if args.command == "workflow":
         from phy_cli_extra import run_project_command
-        return run_project_command(args, repo)
+        return run_project_command(args, ResearchRepository(args.db))
+    if args.command == "literature":
+        if args.literature_action == "search":
+            try:
+                result = search_literature(
+                    args.query,
+                    max_results=args.limit,
+                    providers=args.providers,
+                    cache_dir=args.cache_dir,
+                )
+            except (OSError, ValueError) as exc:
+                parser.error(f"Could not search literature: {exc}")
+            if args.json:
+                print(json.dumps(analyze_literature(result["papers"]), indent=2, sort_keys=True))
+            else:
+                for paper in analyze_literature(result["papers"]):
+                    print(
+                        f"{paper.get('title')} [{paper.get('content_status')}] "
+                        f"- {paper.get('url')}"
+                    )
+                    if paper.get("abstract_claims"):
+                        print("  abstract claims:")
+                        for claim in paper["abstract_claims"][:5]:
+                            print(f"    [{claim['claim_type']}] {claim['text']}")
+                for error in result["errors"]:
+                    print(f"{error['provider']} unavailable: {error['error']}")
+            return 0
+
+        if args.literature_action == "inspect":
+            result = search_literature(
+                args.identifier,
+                max_results=10,
+                providers=[args.provider],
+            )
+            paper = next(
+                (
+                    item for item in result["papers"]
+                    if args.identifier.lower() in (
+                        str(item.get("primary_id") or "").lower(),
+                        str((item.get("identifiers") or {}).get("doi") or "").lower(),
+                        str((item.get("identifiers") or {}).get("arxiv") or "").lower(),
+                        str(item.get("title") or "").lower(),
+                    )
+                ),
+                result["papers"][0] if result["papers"] else None,
+            )
+            if paper is None:
+                output = {
+                    "identifier": args.identifier,
+                    "status": "not_found",
+                    "provider_errors": result["errors"],
+                }
+                if args.json:
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                else:
+                    print(f"Paper not found: {args.identifier}")
+                return 2
+            inspected = inspect_paper(
+                paper,
+                retrieve_arxiv_source=args.retrieve_arxiv_source,
+            )
+            if args.json:
+                print(json.dumps(inspected, indent=2, sort_keys=True))
+            else:
+                print(json.dumps(inspected, indent=2, sort_keys=True))
+            return 0
+    repo = ResearchRepository(args.db)
+
+    if args.command == "research" and args.action in ("question", "project"):
+        from phy_project import (
+            ResearchProjectRepository,
+            create_research_project,
+            render_project_json,
+            render_project_markdown,
+            run_research_project,
+            validate_project_hypotheses,
+            write_project_reports,
+        )
+
+        if args.action == "question":
+            if getattr(args, "resume", None):
+                project_id = args.resume
+            else:
+                if not getattr(args, "question", None):
+                    parser.error("--question is required when creating a project")
+                project = create_research_project(
+                    args.question,
+                    field=args.field,
+                    database=args.db,
+                )
+                project_id = project.project_id
+            project = run_research_project(
+                project_id,
+                max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds,
+                discover=args.discover,
+                providers=args.provider,
+                dataset_cache_dir=args.dataset_cache_dir,
+                literature=args.literature,
+                database=args.db,
+                seed=args.seed,
+                resume=bool(args.resume),
+                **project_input_options(),
+            )
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
+            return 0 if project.status == "completed" else 2
+
+        if args.project_action == "question":
+            project = create_research_project(
+                args.question,
+                field=args.field,
+                database=args.db,
+            )
+            project = run_research_project(
+                project.project_id,
+                max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds,
+                discover=args.discover,
+                providers=args.provider,
+                dataset_cache_dir=args.dataset_cache_dir,
+                literature=args.literature,
+                database=args.db,
+                seed=args.seed,
+                **project_input_options(),
+            )
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
+            return 0 if project.status == "completed" else 2
+
+        if args.project_action == "create":
+            project = create_research_project(
+                args.question,
+                field=args.field,
+                database=args.db,
+            )
+            print(json.dumps({
+                "project_id": project.project_id,
+                "tasks": [
+                    {"task_id": task.task_id, "task_type": task.task_type, "title": task.title}
+                    for task in project.tasks
+                ],
+            }, indent=2))
+            return 0
+
+        project_repo = ResearchProjectRepository(args.db)
+        if args.project_action == "delegate-aether":
+            from phy_aether import make_request
+
+            project = project_repo.get_project(args.project_id)
+            if project is None:
+                parser.error(f"Research project not found: {args.project_id}")
+            task = next((item for item in project.tasks if item.task_id == args.task_id), None)
+            if task is None:
+                parser.error(f"Research task not found in project: {args.task_id}")
+            try:
+                request = make_request(
+                    project.question, args.model, args.values, project.project_id, task.task_id,
+                    rerun=args.rerun,
+                )
+                project_repo.set_execution_request(project.project_id, task.task_id, request)
+            except ValueError as exc:
+                parser.error(str(exc))
+            print(
+                f"Attached Aether theory request {request['request_id']} to {task.title}. "
+                f"Resume with: phy-discover research project resume {project.project_id} --db {args.db}"
+            )
+            return 0
+        if args.project_action == "list":
+            rows = project_repo.list_projects()
+            for row in rows:
+                print(f"{row['project_id']} [{row['status']}] {row['field']}: {row['question']}")
+            if not rows:
+                print("No research projects found.")
+            return 0
+
+        if args.project_action == "validate":
+            try:
+                units = (
+                    json.loads(Path(args.units).read_text(encoding="utf-8"))
+                    if args.units else None
+                )
+                provenance = json.loads(
+                    Path(args.provenance).read_text(encoding="utf-8")
+                )
+                uncertainties = (
+                    json.loads(Path(args.uncertainties).read_text(encoding="utf-8"))
+                    if args.uncertainties else None
+                )
+                if units is not None and not isinstance(units, dict):
+                    raise ValueError("units JSON must be an object")
+                if not isinstance(provenance, dict):
+                    raise ValueError("provenance JSON must be an object")
+                if uncertainties is not None and not isinstance(uncertainties, dict):
+                    raise ValueError("uncertainties JSON must be an object")
+                project = validate_project_hypotheses(
+                    args.project_id,
+                    args.dataset,
+                    units=units,
+                    provenance=provenance,
+                    database=args.db,
+                    seed=args.seed,
+                    accept_err=args.accept_error,
+                    measurement_uncertainties=uncertainties,
+                )
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                parser.error(f"Could not validate project hypotheses: {exc}")
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(
+                f"\nSaved {reports['markdown']} and {reports['json']}; "
+                f"project id {project.project_id}"
+            )
+            return 0
+
+        if args.project_action == "inference":
+            project = project_repo.get_project(args.project_id)
+            if project is None:
+                parser.error(f"Research project not found: {args.project_id}")
+            history = project_repo.inference_history(args.project_id, args.limit)
+            content = {
+                "project_id": args.project_id,
+                "scientific_conclusion": project.conclusion.get("scientific_conclusion", {}),
+                "inference_history": history,
+            }
+            if args.json:
+                print(json.dumps(content, indent=2, sort_keys=True))
+            else:
+                print(f"Scientific inference for project {args.project_id}")
+                print(
+                    "Conclusion: "
+                    f"{content['scientific_conclusion'].get('classification', 'not_testable')}"
+                )
+                for item in history:
+                    print(
+                        f"- {item['inference_id']} [{item['inference_type']}] "
+                        f"{item['record'].get('status', 'unknown')}"
+                    )
+                    if item["record"].get("best_by_AIC"):
+                        print(f"  Best AIC model: {item['record']['best_by_AIC']}")
+            return 0
+
+        if args.project_action == "show":
+            project = project_repo.get_project(args.project_id)
+            if project is None:
+                parser.error(f"Research project not found: {args.project_id}")
+            content = (
+                render_project_markdown(project) if args.format == "md"
+                else json.dumps(render_project_json(project), indent=2, sort_keys=True)
+            )
+            if args.out:
+                output = Path(args.out)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(content, encoding="utf-8")
+            else:
+                print(content)
+            return 0
+
+        if args.project_action == "resume":
+            project = run_research_project(
+                args.project_id,
+                max_cycles=args.max_cycles,
+                runtime_seconds=args.runtime_seconds,
+                discover=args.discover,
+                providers=args.provider,
+                dataset_cache_dir=args.dataset_cache_dir,
+                literature=args.literature,
+                database=args.db,
+                seed=args.seed,
+                resume=True,
+                **project_input_options(),
+            )
+            reports = write_project_reports(project, args.out_dir)
+            content = (
+                json.dumps(render_project_json(project), indent=2, sort_keys=True)
+                if args.json else render_project_markdown(project)
+            )
+            print(content)
+            print(f"\nSaved {reports['markdown']} and {reports['json']}; project id {project.project_id}")
+            return 0 if project.status == "completed" else 2
 
     if args.command == "knowledge":
         if args.export_json:
@@ -4772,19 +5292,56 @@ def main(argv=None):
         claims = repo.search(args.query, args.field)
         for claim in claims:
             _print_claim(claim)
+        if args.check_equations or args.constraints:
+            for claim in claims:
+                if args.check_equations:
+                    check = check_equation(claim)
+                    if args.json:
+                        print(json.dumps(check, indent=2, sort_keys=True))
+                    else:
+                        print(
+                            f"Constraint check {claim['id']}: {check['overall_status']}"
+                        )
+                        for item in check["checks"]:
+                            print(f"  {item['name']}: {item['status']} — {item['detail']}")
+                if args.constraints:
+                    print(
+                        f"Constraints {claim['id']}: "
+                        f"assumptions={claim['assumptions']}; "
+                        f"conditions={claim['conditions']}"
+                    )
         if args.concepts:
             concepts = repo.search_concepts(args.query, args.field)
             for concept in concepts:
                 _print_concept(concept, repo.concept_relations(concept["id"]))
             print(f"{len(concepts)} local concept record(s).")
         print(f"{len(claims)} local equation record(s); these are not a complete literature search.")
-        if args.arxiv:
+        if args.arxiv or args.providers:
+            providers = args.providers or ["arxiv"]
             try:
-                metadata = ArxivSearch().search(args.query or args.field)
+                metadata = search_literature(
+                    args.query or args.field,
+                    max_results=10,
+                    providers=providers,
+                )
                 for paper in metadata["papers"]:
-                    print(f"arXiv metadata: {paper['title']} — {paper['url']}")
-            except (urllib.error.URLError, TimeoutError, ET.ParseError) as exc:
-                print(f"arXiv unavailable: {exc}", file=sys.stderr)
+                    identifiers = ", ".join(
+                        f"{key}:{value}"
+                        for key, value in paper.get("identifiers", {}).items()
+                        if value
+                    )
+                    print(
+                        f"{paper['source']} metadata: {paper['title']} — "
+                        f"{paper['url']} [{identifiers or 'no identifier'}]"
+                    )
+                for error in metadata["errors"]:
+                    print(
+                        f"{error['provider']} unavailable: {error['error']}",
+                        file=sys.stderr,
+                    )
+                print(metadata["review_note"])
+            except (urllib.error.URLError, TimeoutError, ET.ParseError, OSError) as exc:
+                print(f"Literature metadata unavailable: {exc}", file=sys.stderr)
                 return 2
         return 0
 
