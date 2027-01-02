@@ -750,6 +750,80 @@ record; this example is not a substitute for a full detector/systematics analysi
 invariant-mass histogram beside the Markdown and JSON reports; the plotted peak is descriptive and
 is not a background-subtracted significance result.
 
+## Autonomous discovery, knowledge graph and modelling engine
+
+`phy_discover` now also provides an integrated question-discovery workflow and a reusable
+computational physics modelling engine. All new state is stored in the same SQLite database
+(`--db`, default `phy_research.sqlite3`); the knowledge graph is additive and does not replace
+the existing equation catalogue.
+
+### Explore a domain and start an investigation
+
+```bash
+# Offline exploration of the local curated catalogue and knowledge graph
+python phy_discover.py discover domain --field thermodynamics --out-dir out
+
+# Live arXiv metadata + accessible HTML full-text extraction, then graph/gaps/questions
+python phy_discover.py discover domain --field thermodynamics --query "thermal conductivity temperature" \
+  --live --max-papers 2 --out-dir out
+
+# Start the complete workflow from the top-ranked generated question (optional: --question-id QID)
+python phy_discover.py discover domain --field thermodynamics --investigate --out-dir out
+
+# Investigate a supplied question through research -> computational -> simulation -> experimental
+python phy_discover.py workflow question \
+  --question "Does a mass on a spring obey simple harmonic motion with m=1 k=4 x0=1 v0=0?" \
+  --field "classical mechanics" --out-dir out
+
+# Supply qualifying independent observed/published evidence later and resume the project
+python phy_discover.py workflow resume PROJECT_ID --new-evidence evidence.json --out-dir out
+python phy_discover.py workflow projects
+python phy_discover.py workflow project PROJECT_ID --format md
+```
+
+A generated exploration report includes retrieved literature records, automatically extracted
+claims, candidate contradictions, research gaps, structured research questions, transparent
+prioritisation factors and cross-domain mathematical similarities. Gaps and questions are
+candidates derived from incomplete retrieval and are never labelled novel discoveries.
+
+### Knowledge graph and models
+
+```bash
+python phy_discover.py graph stats
+python phy_discover.py graph search thermal --field thermodynamics
+python phy_discover.py graph show PAPER_OR_CLAIM_NODE_ID       # neighbours, provenance, explanations
+python phy_discover.py graph contradictions --field thermodynamics
+python phy_discover.py graph export out/graph.json
+
+python phy_discover.py models list
+python phy_discover.py models run mechanics.harmonic_oscillator --param m=1 --param k=4 --param x0=1 --param v0=0
+python phy_discover.py models from-question "RC circuit charging with R=1000 C=1e-6 V0=5" --field electromagnetism
+```
+
+Supported reusable model components: classical mechanics (harmonic/damped/coupled oscillators,
+projectile, pendulum, Kepler orbit), electromagnetism (RC/RLC circuits), thermodynamics (Newton
+cooling, 1D heat diffusion), waves and optics (1D wave equation, single-slit diffraction),
+relativity (Lorentz transform, relativistic energy), quantum mechanics (infinite square well,
+harmonic oscillator) and a BVP validation model. The symbolic layer supports parsing,
+simplification, differentiation, substitution, linear/power-law isolation, dimensional checks and
+NumPy compilation. Unsupported functions return an explicit `unsupported` status. The library is
+intentionally limited and does not claim complete coverage of any physics domain.
+
+### Scientific boundaries
+
+- Paper metadata, abstract-only analysis and accessible full-text extraction are kept distinct;
+  inaccessible PDFs/HTML are never treated as read. Extracted claims are labelled
+  `automatically_extracted` and require source review.
+- Computational and simulation outputs are labelled `simulated`; running a second solver or a
+  parameter sweep is robustness checking, not independent experimental confirmation.
+- Downloaded public datasets are labelled `observed` or `catalogue` as appropriate, but are not
+  automatically independent of the tested relationship. Sending computational or simulation
+  evidence never completes the experimental task; it remains blocked until independent observed
+  or published evidence with provenance is explicitly supplied.
+- Cross-domain links are classified as `mathematical_similarity`, not physical equivalence.
+- Priority scores are transparent relative heuristics for the current candidate set, not an
+  objective measure of scientific importance.
+
 ## What it can find
 
 | Family | Example |
