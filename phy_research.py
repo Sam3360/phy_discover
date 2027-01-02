@@ -4801,6 +4801,126 @@ def main(argv=None):
         help="explicitly request a fresh Aether experiment for this exact input",
     )
     project_delegate.add_argument("--db", default="phy_research.sqlite3")
+    graph = sub.add_parser("graph", help="search and inspect the persistent scientific knowledge graph")
+    graph_actions = graph.add_subparsers(dest="graph_action", required=True)
+    graph_search = graph_actions.add_parser("search")
+    graph_search.add_argument("query", nargs="?", default="")
+    graph_search.add_argument("--field")
+    graph_search.add_argument("--type", dest="node_type")
+    graph_search.add_argument("--limit", type=int, default=20)
+    graph_search.add_argument("--db", default="phy_research.sqlite3")
+    graph_search.add_argument("--json", action="store_true")
+    for action_name in ("show", "neighbors"):
+        graph_show = graph_actions.add_parser(action_name)
+        graph_show.add_argument("node_id")
+        graph_show.add_argument("--type", dest="node_type")
+        graph_show.add_argument("--db", default="phy_research.sqlite3")
+        graph_show.add_argument("--json", action="store_true")
+    graph_stats = graph_actions.add_parser("stats")
+    graph_stats.add_argument("--db", default="phy_research.sqlite3")
+    graph_stats.add_argument("--json", action="store_true")
+    graph_contradictions = graph_actions.add_parser("contradictions")
+    graph_contradictions.add_argument("--field")
+    graph_contradictions.add_argument("--db", default="phy_research.sqlite3")
+    graph_contradictions.add_argument("--json", action="store_true")
+    graph_export = graph_actions.add_parser("export")
+    graph_export.add_argument("path")
+    graph_export.add_argument("--limit", type=int, default=2000)
+    graph_export.add_argument("--db", default="phy_research.sqlite3")
+
+    discover = sub.add_parser(
+        "discover", help="explore a scientific domain: literature, graph, contradictions, gaps, questions"
+    )
+    discover_actions = discover.add_subparsers(dest="discover_action", required=True)
+    discover_domain = discover_actions.add_parser("domain")
+    discover_domain.add_argument("--field", required=True)
+    discover_domain.add_argument("--query", help="optional literature query; defaults to the field")
+    discover_domain.add_argument("--live", action="store_true", help="retrieve arXiv metadata/accessible HTML text")
+    discover_domain.add_argument("--max-papers", type=int, default=2)
+    discover_domain.add_argument("--dataset-probe", action="store_true",
+                                 help="heuristic provider search for generated questions")
+    discover_domain.add_argument("--dataset-cache-dir")
+    discover_domain.add_argument("--investigate", action="store_true",
+                                 help="start a workflow for the top-ranked (or --question-id) question")
+    discover_domain.add_argument("--question-id")
+    discover_domain.add_argument("--discover-datasets", action="store_true",
+                                 help="allow dataset-provider search during the started workflow")
+    discover_domain.add_argument("--runtime-seconds", type=float, default=120)
+    discover_domain.add_argument("--model-parameters",
+                                 help="JSON object of explicit model parameters for --investigate")
+    discover_domain.add_argument("--seed", type=int, default=42)
+    discover_domain.add_argument("--out-dir", default=".")
+    discover_domain.add_argument("--db", default="phy_research.sqlite3")
+    discover_domain.add_argument("--json", action="store_true")
+
+    models_parser = sub.add_parser("models", help="list, run, or construct reusable physical models")
+    models_actions = models_parser.add_subparsers(dest="models_action", required=True)
+    models_list = models_actions.add_parser("list")
+    models_list.add_argument("--field")
+    models_list.add_argument("--query")
+    models_list.add_argument("--json", action="store_true")
+    models_run = models_actions.add_parser("run")
+    models_run.add_argument("model_id")
+    models_run.add_argument("--params", help="JSON object of parameter values with units declared by the model")
+    models_run.add_argument("--param", action="append", help="parameter assignment key=value (repeatable)")
+    models_run.add_argument("--options", help="JSON object of solver/analysis options")
+    models_run.add_argument("--json", action="store_true")
+    models_from = models_actions.add_parser("from-question")
+    models_from.add_argument("question")
+    models_from.add_argument("--hypothesis")
+    models_from.add_argument("--field", default="general")
+    models_from.add_argument("--params", help="JSON object of parameter values")
+    models_from.add_argument("--param", action="append", help="parameter assignment key=value (repeatable)")
+    models_from.add_argument("--options", help="JSON object of solver/analysis options")
+    models_from.add_argument("--json", action="store_true")
+
+    workflow_parser = sub.add_parser(
+        "workflow", help="run or resume the discovery workflow (research, model, simulation, evidence evaluation)"
+    )
+    workflow_actions = workflow_parser.add_subparsers(dest="action", required=True)
+    wf_question = workflow_actions.add_parser("question", help="run the complete question-driven workflow")
+    wf_question.add_argument("--question", required=True)
+    wf_question.add_argument("--field", default="general")
+    wf_question.add_argument("--db", default="phy_research.sqlite3")
+    wf_question.add_argument("--out-dir", default=".")
+    wf_question.add_argument("--live-literature", action="store_true",
+                             help="retrieve arXiv metadata and accessible HTML full text")
+    wf_question.add_argument("--discover-datasets", action="store_true",
+                             help="search registered public dataset providers")
+    wf_question.add_argument("--dataset-cache-dir")
+    wf_question.add_argument("--max-papers", type=int, default=2)
+    wf_question.add_argument("--dataset-limit", type=int, default=3)
+    wf_question.add_argument("--max-tasks", type=int, default=10)
+    wf_question.add_argument("--runtime-seconds", type=float, default=120)
+    wf_question.add_argument("--seed", type=int, default=42)
+    wf_question.add_argument("--accept-error", type=float, default=0.02)
+    wf_question.add_argument("--no-memory", action="store_true")
+    wf_question.add_argument("--model-parameters", help="JSON object of explicit model parameters")
+    wf_question.add_argument("--model-options", help="JSON object of solver/analysis options")
+    wf_question.add_argument("--simulation-sweep", help="JSON object mapping parameters to bounded value lists")
+    wf_question.add_argument("--max-sweep-evaluations", type=int, default=8)
+    wf_question.add_argument("--json", action="store_true")
+    wf_resume = workflow_actions.add_parser("resume", help="resume a saved workflow project with optional new evidence")
+    wf_resume.add_argument("project_id")
+    wf_resume.add_argument("--db", default="phy_research.sqlite3")
+    wf_resume.add_argument("--out-dir", default=".")
+    wf_resume.add_argument("--new-evidence", nargs="*",
+                           help="JSON file(s) with observed/published evidence records")
+    wf_resume.add_argument("--max-tasks", type=int, default=10)
+    wf_resume.add_argument("--runtime-seconds", type=float, default=120)
+    wf_resume.add_argument("--seed", type=int, default=42)
+    wf_resume.add_argument("--accept-error", type=float, default=0.02)
+    wf_resume.add_argument("--json", action="store_true")
+    wf_projects = workflow_actions.add_parser("projects", help="list saved workflow projects")
+    wf_projects.add_argument("--db", default="phy_research.sqlite3")
+    wf_projects.add_argument("--limit", type=int, default=20)
+    wf_projects.add_argument("--json", action="store_true")
+    wf_project = workflow_actions.add_parser("project", help="show a saved workflow project report")
+    wf_project.add_argument("project_id")
+    wf_project.add_argument("--db", default="phy_research.sqlite3")
+    wf_project.add_argument("--format", choices=["md", "json"], default="md")
+    wf_project.add_argument("--out")
+
     args = parser.parse_args(argv)
 
     def project_input_options():
@@ -4835,6 +4955,16 @@ def main(argv=None):
 
     if args.command == "datasets":
         return run_dataset_command(args)
+    if args.command in ("graph", "discover", "models"):
+        from phy_cli_extra import run_graph_command, run_discover_command, run_models_command
+        if args.command == "graph":
+            return run_graph_command(args)
+        if args.command == "discover":
+            return run_discover_command(args)
+        return run_models_command(args)
+    if args.command == "workflow":
+        from phy_cli_extra import run_project_command
+        return run_project_command(args, ResearchRepository(args.db))
     if args.command == "literature":
         if args.literature_action == "search":
             try:
