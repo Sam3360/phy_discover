@@ -1,5 +1,78 @@
 # Development log
 
+## Autonomous discovery and computational modelling engine milestone
+
+### Implemented
+
+- `phy_project.py`: typed, extensible task-type registry with completion criteria (research,
+  computational, simulation, experimental), SQLite project/task/dependency/event store,
+  dependency-ordered bounded execution, atomic task claims, interruption recovery, retry limits,
+  budget requeueing, project metadata/blocked-task reopening, question analysis, and a
+  16-section Markdown report. Experimental completion requires explicitly independent observed or
+  published evidence; computational/simulated evidence and downloaded datasets never satisfy it.
+- `phy_knowledge_graph.py`: persistent typed nodes/edges with mandatory provenance and
+  explanation, confidence, verification status and search/neighbour/export APIs. Ingestion
+  helpers connect catalogue claims, papers, extracted claims, equations, variables, datasets,
+  decisions and projects. Automatic extraction is marked `automatically_extracted`.
+- `phy_literature.py`: arXiv metadata search, accessible HTML/plain-text full-text retrieval
+  (arXiv HTML/ar5iv; abstract redirects are rejected rather than counted as full text), HTML to
+  text, section/sentence splitting, rule-based extraction of claims, equations, methods,
+  limitations, assumptions, uncertainties, statistics and conclusions, plus cautious
+  `unresolved_candidate_disagreement` comparison records.
+- `phy_discovery.py`: seeded catalogue graph, contradiction detection preserving unresolved
+  status, gap identification (conflicting findings, model limitations, missing measurements,
+  unexplained observations, competing explanations, internal coverage gaps flagged as possible
+  retrieval artefacts), structured question generation with token-Jaccard deduplication,
+  heuristic prioritisation with explanations and speculation penalties, cross-domain
+  mathematical-similarity families with caveats, previous-project learning, optional dataset
+  probing and integrated domain exploration with Markdown reporting.
+- `phy_models.py`: symbolic AST layer with simplification, differentiation, substitution,
+  linear/power-law isolation, explicit unsupported-operation reporting, NumPy compilation,
+  dimensional analysis, composable `PhysicalModel`/`Quantity`/`Equation`; ODE solvers (RK4,
+  adaptive Dormand–Prince RK45), root finding, Newton systems, quadrature, golden-section
+  minimisation, tridiagonal BVP, 1D heat (implicit/explicit) and wave solvers, finite-difference
+  eigenproblems, bounded parameter sweeps, local sensitivity, linear stability and Monte Carlo;
+  multi-domain library with validation checks (independent solver, conservation, analytical
+  references, eigen refinement, PDE scheme comparison, BVP reference).
+- `phy_workflow.py`: end-to-end workflow connecting research retrieval (local knowledge, optional
+  live literature, optional dataset provider search/fetch/validation), existing
+  `run_investigation` pipeline for downloaded datasets, reusable model construction/analysis,
+  bounded simulation scenarios or parameter sweeps, explicit experimental evidence evaluation,
+  follow-up question generation, persistence/resumption, knowledge graph ingestion and
+  Markdown/JSON report writing (including linked investigation reports).
+- CLI: `discover domain`, `graph search|show|neighbors|stats|contradictions|export`,
+  `models list|run|from-question`, `research question|resume|projects|project` in
+  `phy_research.py`/`phy_cli_extra.py`, routed through `phy_discover.py`.
+- Tests added in `tests/test_models.py`, `tests/test_project.py`,
+  `tests/test_literature_graph.py`, `tests/test_autonomous_discovery.py`, `tests/test_workflow.py` covering
+  numerical accuracy, dimensional/unsupported checks, persistence, scheduling, interruption and
+  resume, retries, task-type extensibility, evidence independence, literature extraction and
+  comparison, graph provenance, contradiction/gap/question/ranking behaviour, and mocked
+  end-to-end workflows.
+
+### Verified
+
+- `python -m unittest discover -s tests` passes: 106 tests (104 run, 2 existing live dataset tests
+  skipped). Live dataset tests pass separately with `PHY_LIVE_TESTS=1`.
+- `python -m py_compile ...` passes for all new and modified modules; wheel build via
+  `pip wheel . --no-deps --no-build-isolation` succeeds.
+- Mocked deterministic workflow tests use synthetic fixtures only and are explicitly separated
+  from live literature/dataset checks.
+
+### Limitations
+
+- Literature analysis is rule-based and unreviewed; extracted claims, contradictions and gaps can
+  contain false positives/negatives. No full PDF parsing or figure/table interpretation.
+- The model library covers a small set of components; no general PDE engine, arbitrary DAEs,
+  stochastic differential equations, automated symmetry analysis or symbolic conservation-law
+  discovery.
+- Automatic competing-hypothesis generation beyond existing investigation candidates is limited;
+  simulation sweeps and alternate solvers are bounded and are not independent confirmation.
+- Research question discovery and prioritisation are heuristics based on local/retrieved records;
+  absence of a retrieved paper is never treated as evidence of novelty.
+- No background scheduler or interactive browser-based graph visualisation was added; the CLI
+  and JSON/Markdown exports are the interface.
+
 ## Autonomous scientific dataset discovery milestone
 
 ### Implemented

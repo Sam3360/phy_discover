@@ -15,4 +15,7 @@ dependencies = ["numpy>=1.23"]
 phy-discover = "phy_discover:main"
 
 [tool.setuptools]
-py-modules = ["phy_discover", "phy_research", "phy_datasets"]
+py-modules = [
+    "phy_discover", "phy_research", "phy_datasets", "phy_models", "phy_project",
+    "phy_knowledge_graph", "phy_literature", "phy_discovery", "phy_workflow", "phy_cli_extra",
+]
